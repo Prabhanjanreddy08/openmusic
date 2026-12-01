@@ -1,3 +1,5 @@
+import { isNativePlatform } from './nativeAudio';
+
 export type Track = {
   id: string;
   providerId: string;
@@ -241,10 +243,11 @@ export function getApiBaseUrl(): string {
   const envUrl = import.meta.env.VITE_API_URL;
   if (envUrl) return envUrl.replace(/\/$/, '');
   if (typeof window !== 'undefined') {
-    if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-      return '';
+    const protocol = window.location.protocol;
+    if (isNativePlatform() || protocol === 'capacitor:' || protocol === 'ionic:' || protocol === 'file:') {
+      return 'https://openmusic-jnp8.onrender.com';
     }
-    return 'https://openmusic-jnp8.onrender.com';
+    return '';
   }
   return 'https://openmusic-jnp8.onrender.com';
 }

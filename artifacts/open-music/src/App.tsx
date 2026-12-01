@@ -11,6 +11,17 @@ import {
   ListPlus, ArrowLeft, Check, AlertCircle, Headphones,
 } from 'lucide-react';
 import { emptyFilters, searchMusic, SearchProviderError, getApiBaseUrl, type SearchFilters, type Track } from '@/lib/source';
+import { App as CapApp } from '@capacitor/app';
+import {
+  NativeAudio,
+  isNativePlatform,
+  playNativeTrack,
+  pauseNativeTrack,
+  resumeNativeTrack,
+  seekNativeTrack,
+  setNativeVolume,
+  stopNativeTrack,
+} from '@/lib/nativeAudio';
 import '@/index.css';
 
 type Playlist = { id: string; name: string; description: string; trackIds: string[]; createdAt: string };
@@ -83,6 +94,14 @@ function MusicProvider({ children }: { children: ReactNode }) {
   const userPausedRef = useRef(false);
   const ytPlayerRef = useRef<any>(null);
   const pendingVideoRef = useRef<string | null>(null);
+  const playAttemptRef = useRef(0);
+  const fallbackTimerRef = useRef<number | null>(null);
+  const clearFallbackTimer = useCallback(() => {
+    if (fallbackTimerRef.current !== null) {
+      window.clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+  }, []);
   const latest = useRef({ local, current, playing, userPaused: false });
   latest.current = { local, current, playing, userPaused: userPausedRef.current };
 
@@ -228,6 +247,10 @@ function MusicProvider({ children }: { children: ReactNode }) {
     const onTime = () => setCurrentTime(audio.currentTime || 0);
     const onDuration = () => setDuration(Number.isFinite(audio.duration) ? audio.duration : 0);
     const onPlay = () => setPlaying(true);
+    const onPlaying = () => {
+      clearFallbackTimer();
+      setPlaying(true);
+    };
     const onPause = () => setPlaying(false);
     const onEnded = () => {
       const { local: snapshot, current: track } = latest.current;
@@ -236,9 +259,11 @@ function MusicProvider({ children }: { children: ReactNode }) {
       else setPlaying(false);
     };
     const onError = () => {
+      clearFallbackTimer();
+      if (!audio.getAttribute('src')) return;
       const currentTrack = latest.current.current;
       const isYT = currentTrack?.source === 'YouTube' || currentTrack?.id.startsWith('yt:');
-      if (isYT && currentTrack) {
+      if (isYT && currentTrack && !userPausedRef.current) {
         const videoId = currentTrack.providerId || currentTrack.id.replace(/^yt:/, '');
         if (ytPlayerRef.current?.loadVideoById) {
           try {
@@ -260,6 +285,8 @@ function MusicProvider({ children }: { children: ReactNode }) {
     audio.addEventListener('timeupdate', onTime);
     audio.addEventListener('durationchange', onDuration);
     audio.addEventListener('play', onPlay);
+    audio.addEventListener('playing', onPlaying);
+    audio.addEventListener('canplay', clearFallbackTimer);
     audio.addEventListener('pause', onPause);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('error', onError);
@@ -267,11 +294,88 @@ function MusicProvider({ children }: { children: ReactNode }) {
       audio.removeEventListener('timeupdate', onTime);
       audio.removeEventListener('durationchange', onDuration);
       audio.removeEventListener('play', onPlay);
+      audio.removeEventListener('playing', onPlaying);
+      audio.removeEventListener('canplay', clearFallbackTimer);
       audio.removeEventListener('pause', onPause);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('error', onError);
     };
-  }, [audio, local.volume, local.muted]);
+  }, [audio, local.volume, local.muted, clearFallbackTimer]);
+
+  // Native Audio & App State Integration for Mobile Background Playback
+  useEffect(() => {
+    if (!isNativePlatform()) return;
+
+    const subState = NativeAudio.addListener('playbackStateChanged', (data) => {
+      if (data.state === 'playing') {
+        userPausedRef.current = false;
+        setPlaying(true);
+      } else if (data.state === 'paused' || data.state === 'stopped') {
+        setPlaying(false);
+      }
+    });
+
+    const subTime = NativeAudio.addListener('timeUpdated', (data) => {
+      if (typeof data.currentTime === 'number') setCurrentTime(data.currentTime);
+      if (typeof data.duration === 'number' && data.duration > 0) setDuration(data.duration);
+    });
+
+    const subEnded = NativeAudio.addListener('trackEnded', () => {
+      const { local: snapshot, current: track } = latest.current;
+      if (snapshot.repeat === 'one' && track) {
+        void playNativeTrack(track);
+      } else if (snapshot.repeat === 'all' || snapshot.queue.length > 1) {
+        nextRef.current();
+      } else {
+        setPlaying(false);
+      }
+    });
+
+    const subNext = NativeAudio.addListener('remoteNext', () => {
+      nextRef.current();
+    });
+
+    const subPrev = NativeAudio.addListener('remotePrevious', () => {
+      previousRef.current();
+    });
+
+    const subSeek = NativeAudio.addListener('remoteSeek', (data) => {
+      if (typeof data.position === 'number') setCurrentTime(data.position);
+    });
+
+    const subErr = NativeAudio.addListener('playbackError', (data) => {
+      setPlaying(false);
+      setPlaybackError(data.message || 'Playback error. Skipping track...');
+      setTimeout(() => {
+        if (latest.current.local.queue.length > 1) {
+          nextRef.current();
+        }
+      }, 1500);
+    });
+
+    const subApp = CapApp.addListener('appStateChange', (state) => {
+      if (state.isActive) {
+        NativeAudio.getState().then((s) => {
+          if (s) {
+            setPlaying(s.playing);
+            if (s.currentTime > 0) setCurrentTime(s.currentTime);
+            if (s.duration > 0) setDuration(s.duration);
+          }
+        }).catch(() => {});
+      }
+    });
+
+    return () => {
+      subState.then((h) => h.remove());
+      subTime.then((h) => h.remove());
+      subEnded.then((h) => h.remove());
+      subNext.then((h) => h.remove());
+      subPrev.then((h) => h.remove());
+      subSeek.then((h) => h.remove());
+      subErr.then((h) => h.remove());
+      subApp.then((h) => h.remove());
+    };
+  }, []);
 
   const cacheTracks = useCallback((tracks: Track[]) => patch((old) => {
     const nextTracks = { ...old.tracks };
@@ -280,6 +384,8 @@ function MusicProvider({ children }: { children: ReactNode }) {
   }), [patch]);
 
   const playTrack = useCallback((track: Track, items?: Track[]) => {
+    const attemptId = ++playAttemptRef.current;
+    clearFallbackTimer();
     cacheTracks([track, ...(items || [])]);
     userPausedRef.current = false;
     setCurrent(track);
@@ -290,20 +396,61 @@ function MusicProvider({ children }: { children: ReactNode }) {
     const videoId = track.providerId || track.id.replace(/^yt:/, '');
     const apiBase = getApiBaseUrl();
     const streamUrl = isYT
-      ? (track.audioUrl && track.audioUrl.includes('/api/youtube/stream')
-          ? track.audioUrl
-          : `${apiBase}/api/youtube/stream?id=${encodeURIComponent(videoId)}`)
+      ? `${apiBase}/api/youtube/stream?id=${encodeURIComponent(videoId)}`
       : track.audioUrl;
 
-    if (audio) {
+    const playableTrack: Track = { ...track, audioUrl: streamUrl };
+
+    if (isNativePlatform()) {
+      if (audio) {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      }
+      if (ytPlayerRef.current?.pauseVideo) {
+        try { ytPlayerRef.current.pauseVideo(); } catch {}
+      }
+      playNativeTrack(playableTrack).then((success) => {
+        if (playAttemptRef.current !== attemptId) return;
+        if (success) {
+          setPlaying(true);
+        } else {
+          setPlaying(false);
+          setPlaybackError('Playback could not start. Try another recording.');
+        }
+      }).catch(() => {
+        if (playAttemptRef.current !== attemptId) return;
+        setPlaying(false);
+        setPlaybackError('Playback could not start. Try another recording.');
+      });
+    } else if (audio) {
       if (ytPlayerRef.current?.pauseVideo) {
         try { ytPlayerRef.current.pauseVideo(); } catch {}
       }
       audio.src = streamUrl;
-      audio.load();
+      if (isYT) {
+        fallbackTimerRef.current = window.setTimeout(() => {
+          fallbackTimerRef.current = null;
+          if (playAttemptRef.current !== attemptId || userPausedRef.current) return;
+          if (audio.readyState < 3 && audio.paused && ytPlayerRef.current?.loadVideoById) {
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+            try {
+              ytPlayerRef.current.loadVideoById(videoId);
+              ytPlayerRef.current.playVideo();
+              setPlaying(true);
+            } catch {}
+          }
+        }, 10_000);
+      }
       void audio.play().then(() => {
+        if (playAttemptRef.current !== attemptId) return;
+        clearFallbackTimer();
         setPlaying(true);
       }).catch((error: unknown) => {
+        if (playAttemptRef.current !== attemptId) return;
+        clearFallbackTimer();
         if (error instanceof DOMException && error.name === 'AbortError') return;
         // Fallback to IFrame player if direct stream fails
         if (isYT && ytPlayerRef.current?.loadVideoById) {
@@ -323,7 +470,7 @@ function MusicProvider({ children }: { children: ReactNode }) {
       const queue = items?.length ? items : [track];
       return { queue, recent: [track, ...old.recent.filter((item) => item.id !== track.id)].slice(0, 100) };
     });
-  }, [audio, cacheTracks, patch]);
+  }, [audio, cacheTracks, clearFallbackTimer, patch]);
 
   const next = useCallback(() => {
     userPausedRef.current = false;
@@ -338,6 +485,9 @@ function MusicProvider({ children }: { children: ReactNode }) {
     if (nextIndex >= state.queue.length) nextIndex = state.repeat === 'all' ? 0 : -1;
     if (nextIndex >= 0) playTrack(state.queue[nextIndex], state.queue);
     else {
+      if (isNativePlatform()) {
+        void stopNativeTrack();
+      }
       if (audio) { audio.pause(); audio.currentTime = 0; }
       if (ytPlayerRef.current?.pauseVideo) {
         try { ytPlayerRef.current.pauseVideo(); } catch {}
@@ -360,12 +510,17 @@ function MusicProvider({ children }: { children: ReactNode }) {
     const index = state.queue.findIndex((track) => track.id === now?.id);
     if (index > 0) playTrack(state.queue[index - 1], state.queue);
     else {
+      if (isNativePlatform()) {
+        void seekNativeTrack(0);
+      }
       if (audio) audio.currentTime = 0;
       if (isYT && ytPlayerRef.current?.seekTo) {
         try { ytPlayerRef.current.seekTo(0, true); } catch {}
       }
     }
   }, [audio, current, playTrack]);
+  const previousRef = useRef(previous);
+  previousRef.current = previous;
 
   const togglePlay = useCallback(() => {
     if (!current) {
@@ -373,8 +528,21 @@ function MusicProvider({ children }: { children: ReactNode }) {
       if (track) playTrack(track, local.queue.length ? local.queue : [track]);
       return;
     }
+    if (isNativePlatform()) {
+      if (playing) {
+        userPausedRef.current = true;
+        void pauseNativeTrack();
+        setPlaying(false);
+      } else {
+        userPausedRef.current = false;
+        void resumeNativeTrack();
+        setPlaying(true);
+      }
+      return;
+    }
     const isYT = current.source === 'YouTube' || current.id.startsWith('yt:');
     if (playing) {
+      clearFallbackTimer();
       userPausedRef.current = true;
       if (audio) audio.pause();
       if (isYT && ytPlayerRef.current?.pauseVideo) {
@@ -393,11 +561,15 @@ function MusicProvider({ children }: { children: ReactNode }) {
         try { ytPlayerRef.current.playVideo(); setPlaying(true); } catch {}
       }
     }
-  }, [audio, current, playing, local.queue, local.recent, playTrack]);
+  }, [audio, current, playing, local.queue, local.recent, playTrack, clearFallbackTimer]);
 
   const seek = useCallback((value: number) => {
     if (!Number.isFinite(value)) return;
     setCurrentTime(value);
+    if (isNativePlatform()) {
+      void seekNativeTrack(value);
+      return;
+    }
     if (audio) {
       try { audio.currentTime = value; } catch {}
     }
@@ -409,6 +581,9 @@ function MusicProvider({ children }: { children: ReactNode }) {
 
   const setVolume = useCallback((value: number) => {
     const safe = Math.max(0, Math.min(1, value));
+    if (isNativePlatform()) {
+      void setNativeVolume(safe);
+    }
     if (ytPlayerRef.current?.setVolume) {
       ytPlayerRef.current.setVolume(safe * 100);
     }
@@ -901,7 +1076,7 @@ function PlayerBar({ onQueue }: { onQueue: () => void }) {
     <div className="player-controls"><div className="control-buttons"><button className={`player-control ${music.shuffle ? 'control-on' : ''}`} onClick={music.toggleShuffle} aria-label="Shuffle" data-testid="button-shuffle"><Shuffle size={15} /></button><button className="player-control" onClick={music.previous} aria-label="Previous track" data-testid="button-previous"><SkipBack size={17} fill="currentColor" /></button><button className="play-button" onClick={music.togglePlay} aria-label={music.playing ? 'Pause' : 'Play'} data-testid="button-play-pause">{music.playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}</button><button className="player-control" onClick={music.next} aria-label="Next track" data-testid="button-next"><SkipForward size={17} fill="currentColor" /></button><button className={`player-control ${music.repeat !== 'off' ? 'control-on' : ''}`} onClick={music.toggleRepeat} aria-label="Change repeat mode" data-testid="button-repeat">{music.repeat === 'one' ? <Repeat1 size={16} /> : <Repeat size={16} />}</button></div>
       <div className="seek-line"><span>{formatTime(music.currentTime)}</span><input type="range" min="0" max={music.duration || 100} value={music.duration ? music.currentTime : 0} onChange={(event) => music.seek(Number(event.target.value))} aria-label="Seek" data-testid="input-seek" style={{ '--progress': `${progress}%` } as CSSProperties} /><span>{formatTime(music.duration)}</span></div>
     </div>
-    <div className="player-extra"><button className="player-control queue-control" onClick={onQueue} aria-label="Open queue" data-testid="button-queue"><ListMusic size={17} /><span>{music.queue.length}</span></button><button className="mobile-play-control" onClick={music.togglePlay} aria-label={music.playing ? 'Pause' : 'Play'} data-testid="mobile-button-play-pause">{music.playing ? <Pause size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" />}</button><button className="player-control" onClick={music.toggleMute} aria-label={music.muted ? 'Unmute' : 'Mute'} data-testid="button-mute">{music.muted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button><input className="volume-range" type="range" min="0" max="1" step=".01" value={music.muted ? 0 : music.volume} onChange={(event) => music.setVolume(Number(event.target.value))} aria-label="Volume" data-testid="input-volume" /><button className="player-control expand-player" onClick={() => music.setExpanded(true)} aria-label="Expand player" data-testid="button-expand-player"><ChevronDown size={17} /></button></div>
+    <div className="player-extra"><button className="player-control mobile-skip-control" onClick={(e) => { e.stopPropagation(); music.previous(); }} aria-label="Previous track"><SkipBack size={16} fill="currentColor" /></button><button className="mobile-play-control" onClick={(e) => { e.stopPropagation(); music.togglePlay(); }} aria-label={music.playing ? 'Pause' : 'Play'} data-testid="mobile-button-play-pause">{music.playing ? <Pause size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" />}</button><button className="player-control mobile-skip-control" onClick={(e) => { e.stopPropagation(); music.next(); }} aria-label="Next track"><SkipForward size={16} fill="currentColor" /></button><button className="player-control queue-control" onClick={onQueue} aria-label="Open queue" data-testid="button-queue"><ListMusic size={17} /><span>{music.queue.length}</span></button><button className="player-control" onClick={music.toggleMute} aria-label={music.muted ? 'Unmute' : 'Mute'} data-testid="button-mute">{music.muted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button><input className="volume-range" type="range" min="0" max="1" step=".01" value={music.muted ? 0 : music.volume} onChange={(event) => music.setVolume(Number(event.target.value))} aria-label="Volume" data-testid="input-volume" /><button className="player-control expand-player" onClick={() => music.setExpanded(true)} aria-label="Expand player" data-testid="button-expand-player"><ChevronDown size={17} /></button></div>
     <div className="player-progress" style={{ transform: `scaleX(${progress / 100})` }} />
   </div>;
 }
@@ -919,13 +1094,29 @@ function ExpandedPlayer({ onClose }: { onClose: () => void }) {
   const music = useMusic();
   const track = music.current;
   const progress = music.duration ? (music.currentTime / music.duration) * 100 : 0;
-  return <div className="expanded-overlay" data-testid="expanded-player"><button className="expanded-close" onClick={onClose} aria-label="Close expanded player"><ChevronDown size={20} /></button><div className="expanded-content">
-    <div className="expanded-record">{track && <img src={track.artworkUrl} alt="" onError={(event) => { event.currentTarget.style.visibility = 'hidden'; }} />}<Disc3 className="expanded-disc" size={125} strokeWidth={.65} /></div>
-    {track && <div className="expanded-credit"><a href={track.sourceUrl} target="_blank" rel="noreferrer">Open on YouTube <ExternalLink size={12} /></a></div>}
-    <div className="expanded-seek"><input type="range" min="0" max={music.duration || 100} value={music.duration ? music.currentTime : 0} onChange={(event) => music.seek(Number(event.target.value))} aria-label="Seek playback" style={{ '--progress': `${progress}%` } as CSSProperties} /><div><span>{formatTime(music.currentTime)}</span><span>{formatTime(music.duration)}</span></div></div>
-    <div className="expanded-controls"><button className={`player-control ${music.shuffle ? 'control-on' : ''}`} onClick={music.toggleShuffle} aria-label="Toggle shuffle"><Shuffle size={19} /></button><button className="player-control" onClick={music.previous} aria-label="Previous"><SkipBack size={22} fill="currentColor" /></button><button className="expanded-play" onClick={music.togglePlay} aria-label={music.playing ? 'Pause' : 'Play'}>{music.playing ? <Pause size={25} fill="currentColor" /> : <Play size={25} fill="currentColor" />}</button><button className="player-control" onClick={music.next} aria-label="Next"><SkipForward size={22} fill="currentColor" /></button><button className={`player-control ${music.repeat !== 'off' ? 'control-on' : ''}`} onClick={music.toggleRepeat} aria-label="Repeat"><Repeat size={19} /></button></div>
-    <div className="expanded-volume"><button className="player-control" onClick={music.toggleMute} aria-label={music.muted ? 'Unmute' : 'Mute'} data-testid="expanded-button-mute">{music.muted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button><input type="range" min="0" max="1" step=".01" value={music.muted ? 0 : music.volume} onChange={(event) => music.setVolume(Number(event.target.value))} aria-label="Volume" data-testid="expanded-input-volume" /></div>
-  </div></div>;
+  const isFavorite = track ? music.favorites.includes(track.id) : false;
+
+  return <div className="expanded-overlay" data-testid="expanded-player">
+    <div className="expanded-header-bar">
+      <button className="expanded-close" onClick={onClose} aria-label="Close expanded player"><ChevronDown size={22} /></button>
+      <span className="expanded-top-caption">PLAYING FROM OPEN MUSIC</span>
+      {track && <button className={`expanded-like ${isFavorite ? 'liked' : ''}`} onClick={() => music.toggleFavorite(track)} aria-label={isFavorite ? 'Remove favorite' : 'Add favorite'}><Heart size={19} fill={isFavorite ? 'currentColor' : 'none'} /></button>}
+    </div>
+    <div className="expanded-content">
+      <div className="expanded-record">
+        {track?.artworkUrl ? <img src={track.artworkUrl} alt="" onError={(event) => { event.currentTarget.style.visibility = 'hidden'; }} /> : <div className="expanded-art-placeholder"><Music2 size={60} strokeWidth={1.2} /></div>}
+        <Disc3 className="expanded-disc" size={125} strokeWidth={.65} />
+      </div>
+      <div className="expanded-info">
+        <h2 className="serif">{track?.title || 'Unknown Track'}</h2>
+        <p>{track?.artist || 'Unknown Artist'}</p>
+      </div>
+      {track?.sourceUrl && <div className="expanded-credit"><a href={track.sourceUrl} target="_blank" rel="noreferrer">Source on {track.source || 'YouTube'} <ExternalLink size={12} /></a></div>}
+      <div className="expanded-seek"><input type="range" min="0" max={music.duration || 100} value={music.duration ? music.currentTime : 0} onChange={(event) => music.seek(Number(event.target.value))} aria-label="Seek playback" style={{ '--progress': `${progress}%` } as CSSProperties} /><div className="seek-labels"><span>{formatTime(music.currentTime)}</span><span>{formatTime(music.duration)}</span></div></div>
+      <div className="expanded-controls"><button className={`player-control ${music.shuffle ? 'control-on' : ''}`} onClick={music.toggleShuffle} aria-label="Toggle shuffle"><Shuffle size={19} /></button><button className="player-control" onClick={music.previous} aria-label="Previous"><SkipBack size={24} fill="currentColor" /></button><button className="expanded-play" onClick={music.togglePlay} aria-label={music.playing ? 'Pause' : 'Play'}>{music.playing ? <Pause size={26} fill="currentColor" /> : <Play size={26} fill="currentColor" />}</button><button className="player-control" onClick={music.next} aria-label="Next"><SkipForward size={24} fill="currentColor" /></button><button className={`player-control ${music.repeat !== 'off' ? 'control-on' : ''}`} onClick={music.toggleRepeat} aria-label="Repeat">{music.repeat === 'one' ? <Repeat1 size={19} /> : <Repeat size={19} />}</button></div>
+      <div className="expanded-volume"><button className="player-control" onClick={music.toggleMute} aria-label={music.muted ? 'Unmute' : 'Mute'} data-testid="expanded-button-mute">{music.muted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button><input type="range" min="0" max="1" step=".01" value={music.muted ? 0 : music.volume} onChange={(event) => music.setVolume(Number(event.target.value))} aria-label="Volume" data-testid="expanded-input-volume" /></div>
+    </div>
+  </div>;
 }
 
 function formatTime(seconds: number) {

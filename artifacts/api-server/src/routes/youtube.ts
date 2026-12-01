@@ -1,11 +1,16 @@
 import { Router, type IRouter } from "express";
 import { type ErrorResponse, SearchYouTubeQueryParams, SearchYouTubeResponse } from "@workspace/api-zod";
 import { Ytdl } from "@distube/ytdl-core";
-import { Readable } from "node:stream";
 
 const router: IRouter = Router();
 const CACHE_TTL = 5 * 60_000;
 const CACHE_LIMIT = 120;
+const CHUNK_SIZE = 1024 * 1024;
+const GET_INFO_TIMEOUT_MS = 12_000;
+const CHUNK_TIMEOUT_MS = 15_000;
+const STREAM_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
 const responseCache = new Map<string, { createdAt: number; data: ReturnType<typeof SearchYouTubeResponse.parse> }>();
 
 const ytdl = new Ytdl();
@@ -16,6 +21,54 @@ interface CachedAudioStream {
   expiresAt: number;
 }
 const streamUrlCache = new Map<string, CachedAudioStream>();
+const inFlightInfo = new Map<string, Promise<CachedAudioStream | null>>();
+
+async function getStreamInfo(id: string, forceRefresh = false): Promise<CachedAudioStream | null> {
+  if (!forceRefresh) {
+    const cached = streamUrlCache.get(id);
+    if (cached && Date.now() < cached.expiresAt) return cached;
+  } else {
+    streamUrlCache.delete(id);
+  }
+
+  const existing = inFlightInfo.get(id);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("YouTube metadata lookup timed out")), GET_INFO_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    const info = await Promise.race([ytdl.getInfo(id), timeoutPromise]);
+    const audioFormats = info.formats.filter((f) => f.hasAudio && !f.hasVideo && f.url);
+    if (!audioFormats.length) return null;
+
+    const mp4Audio = audioFormats
+      .filter((f) => f.container === "mp4" || f.mimeType?.includes("audio/mp4"))
+      .sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
+    const best = mp4Audio || audioFormats.sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
+    if (!best?.url) return null;
+
+    const parsedLength = best.contentLength ? Number(best.contentLength) : undefined;
+    const item: CachedAudioStream = {
+      url: best.url,
+      mimeType: best.mimeType || "audio/mp4",
+      contentLength: parsedLength && Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : undefined,
+      expiresAt: Date.now() + 2 * 3600_000,
+    };
+    streamUrlCache.set(id, item);
+    if (streamUrlCache.size > 200) {
+      const oldest = streamUrlCache.keys().next().value;
+      if (oldest) streamUrlCache.delete(oldest);
+    }
+    return item;
+  })().finally(() => {
+    inFlightInfo.delete(id);
+  });
+
+  inFlightInfo.set(id, promise);
+  return promise;
+}
 
 function errorBody(error: string): ErrorResponse {
   return { error };
@@ -170,118 +223,162 @@ router.get("/youtube/stream", async (req, res): Promise<void> => {
     return;
   }
 
+  const abortController = new AbortController();
+  const onResClose = () => {
+    if (!res.writableEnded) abortController.abort();
+  };
+  res.on("close", onResClose);
+
   try {
-    let cached = streamUrlCache.get(id);
-    if (!cached || Date.now() > cached.expiresAt) {
-      const info = await ytdl.getInfo(id);
-      const audioFormats = info.formats.filter((f) => f.hasAudio && !f.hasVideo && f.url);
-      if (!audioFormats.length) {
-        res.status(404).json(errorBody("No direct audio format found for this video."));
-        return;
-      }
-
-      // Prioritize AAC / mp4 (itag 140 or similar) for full iOS Safari and Android Chrome compatibility
-      const mp4Audio = audioFormats
-        .filter((f) => f.container === "mp4" || f.mimeType?.includes("audio/mp4"))
-        .sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
-
-      const best = mp4Audio || audioFormats.sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
-      if (!best || !best.url) {
-        res.status(404).json(errorBody("No direct audio format found for this video."));
-        return;
-      }
-
-      const streamItem: CachedAudioStream = {
-        url: best.url,
-        mimeType: best.mimeType || "audio/mp4",
-        contentLength: best.contentLength ? Number(best.contentLength) : undefined,
-        expiresAt: Date.now() + 2 * 3600_000,
-      };
-      cached = streamItem;
-      streamUrlCache.set(id, streamItem);
-      if (streamUrlCache.size > 200) {
-        const oldest = streamUrlCache.keys().next().value;
-        if (oldest) streamUrlCache.delete(oldest);
-      }
-    }
-
+    let cached = await getStreamInfo(id);
     if (!cached) {
-      res.status(404).json(errorBody("Audio stream not available."));
+      res.status(404).json(errorBody("No direct audio format found for this video."));
       return;
     }
 
-    // Forward range requests
-    const range = req.headers.range;
-    const upstreamHeaders: Record<string, string> = {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    };
-    if (range) {
-      upstreamHeaders["Range"] = range;
+    const totalKnown = cached.contentLength;
+    const rawRange = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+    const rangeMatch = rawRange ? /^bytes=(\d*)-(\d*)$/i.exec(rawRange) : null;
+
+    let hasRange = Boolean(rangeMatch);
+    let start = 0;
+    let end = totalKnown ? totalKnown - 1 : undefined;
+
+    if (rangeMatch) {
+      const [, rawStart, rawEnd] = rangeMatch;
+      if (!rawStart && !rawEnd) {
+        res.status(416).end();
+        return;
+      }
+      if (!rawStart && rawEnd && totalKnown) {
+        start = Math.max(0, totalKnown - Number(rawEnd));
+        end = totalKnown - 1;
+      } else {
+        start = rawStart ? Number(rawStart) : 0;
+        end = rawEnd ? Number(rawEnd) : totalKnown ? totalKnown - 1 : undefined;
+      }
+      if (Number.isNaN(start) || (end !== undefined && (Number.isNaN(end) || end < start)) || (totalKnown !== undefined && start >= totalKnown)) {
+        if (totalKnown) res.setHeader("Content-Range", `bytes */${totalKnown}`);
+        res.status(416).end();
+        return;
+      }
+      if (totalKnown !== undefined && end !== undefined) {
+        end = Math.min(end, totalKnown - 1);
+      }
     }
 
-    let upstream = await fetch(cached.url, {
-      headers: upstreamHeaders,
-      signal: AbortSignal.timeout(30_000),
-    });
+    const fetchChunk = (url: string, s: number, e: number) =>
+      fetch(url, {
+        headers: { "User-Agent": STREAM_USER_AGENT, Range: `bytes=${s}-${e}` },
+        signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(CHUNK_TIMEOUT_MS)]),
+      });
 
-    // If cached URL expired (403 / 410), refresh cache once
+    const firstEnd = end !== undefined ? Math.min(start + CHUNK_SIZE - 1, end) : start + CHUNK_SIZE - 1;
+    let upstream = await fetchChunk(cached.url, start, firstEnd);
+
     if (upstream.status === 403 || upstream.status === 410) {
-      streamUrlCache.delete(id);
-      const freshInfo = await ytdl.getInfo(id);
-      const freshAudioFormats = freshInfo.formats.filter((f) => f.hasAudio && !f.hasVideo && f.url);
-      const freshMp4 = freshAudioFormats
-        .filter((f) => f.container === "mp4" || f.mimeType?.includes("audio/mp4"))
-        .sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
-      const freshBest = freshMp4 || freshAudioFormats.sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
-
-      if (!freshBest || !freshBest.url) {
+      await upstream.body?.cancel().catch(() => {});
+      cached = await getStreamInfo(id, true);
+      if (!cached) {
         res.status(404).json(errorBody("No direct audio format found for this video."));
         return;
       }
-
-      const freshStreamItem: CachedAudioStream = {
-        url: freshBest.url,
-        mimeType: freshBest.mimeType || "audio/mp4",
-        contentLength: freshBest.contentLength ? Number(freshBest.contentLength) : undefined,
-        expiresAt: Date.now() + 2 * 3600_000,
-      };
-      cached = freshStreamItem;
-      streamUrlCache.set(id, freshStreamItem);
-
-      upstream = await fetch(cached.url, {
-        headers: upstreamHeaders,
-        signal: AbortSignal.timeout(30_000),
-      });
+      upstream = await fetchChunk(cached.url, start, firstEnd);
     }
 
-    res.status(upstream.status);
+    if (!upstream.ok && upstream.status !== 206) {
+      await upstream.body?.cancel().catch(() => {});
+      res.status(502).json(errorBody(`Upstream audio returned ${upstream.status}.`));
+      return;
+    }
+
+    const crHeader = upstream.headers.get("content-range");
+    const totalFromRange = crHeader ? Number(/\/(\d+)$/.exec(crHeader)?.[1]) : NaN;
+    const totalLength = totalKnown || (Number.isFinite(totalFromRange) && totalFromRange > 0 ? totalFromRange : undefined);
+    if (totalLength && !cached.contentLength) cached.contentLength = totalLength;
+
+    const finalEnd = end !== undefined
+      ? (totalLength !== undefined ? Math.min(end, totalLength - 1) : end)
+      : (totalLength !== undefined ? totalLength - 1 : undefined);
+
+    res.status(hasRange ? 206 : 200);
     res.setHeader("Content-Type", upstream.headers.get("content-type") || cached.mimeType || "audio/mp4");
     res.setHeader("Accept-Ranges", "bytes");
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
     res.setHeader("Cache-Control", "public, max-age=3600");
 
-    const contentRange = upstream.headers.get("content-range");
-    if (contentRange) res.setHeader("Content-Range", contentRange);
+    if (hasRange && finalEnd !== undefined && totalLength !== undefined) {
+      res.setHeader("Content-Range", `bytes ${start}-${finalEnd}/${totalLength}`);
+      res.setHeader("Content-Length", String(finalEnd - start + 1));
+    } else if (!hasRange && totalLength !== undefined) {
+      res.setHeader("Content-Length", String(totalLength));
+    }
 
-    const contentLength = upstream.headers.get("content-length");
-    if (contentLength) res.setHeader("Content-Length", contentLength);
-
-    if (req.method === "HEAD" || !upstream.body) {
+    if (req.method === "HEAD") {
+      await upstream.body?.cancel().catch(() => {});
       res.end();
       return;
     }
 
-    const nodeStream = Readable.fromWeb(upstream.body as any);
-    nodeStream.pipe(res);
+    let cursor = start;
+    let currentResp: Response | null = upstream;
+    while (currentResp && !abortController.signal.aborted) {
+      if (currentResp.body) {
+        const reader = currentResp.body.getReader();
+        try {
+          while (!abortController.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              cursor += value.byteLength;
+              if (!res.write(value) && !res.writableEnded && !res.destroyed) {
+                await new Promise<void>((resolve) => {
+                  const doneWait = () => { res.off("drain", doneWait); res.off("close", doneWait); resolve(); };
+                  res.once("drain", doneWait);
+                  res.once("close", doneWait);
+                });
+              }
+              if (res.writableEnded || res.destroyed) {
+                await reader.cancel().catch(() => {});
+                return;
+              }
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+      if (finalEnd === undefined || cursor > finalEnd || abortController.signal.aborted) break;
+      const nextEnd = Math.min(cursor + CHUNK_SIZE - 1, finalEnd);
+      currentResp = await fetchChunk(cached.url, cursor, nextEnd);
+      if (currentResp.status === 403 || currentResp.status === 410) {
+        await currentResp.body?.cancel().catch(() => {});
+        const refreshed = await getStreamInfo(id, true);
+        if (!refreshed) break;
+        cached = refreshed;
+        currentResp = await fetchChunk(cached.url, cursor, nextEnd);
+      }
+      if (!currentResp.ok && currentResp.status !== 206) {
+        await currentResp.body?.cancel().catch(() => {});
+        break;
+      }
+    }
 
-    req.on("close", () => {
-      nodeStream.destroy();
-    });
+    if (!res.writableEnded) res.end();
   } catch (err: any) {
+    if (abortController.signal.aborted || err?.name === "AbortError") {
+      if (!res.writableEnded) res.end();
+      return;
+    }
     req.log?.warn?.({ err, videoId: id }, "Failed to stream YouTube audio");
-    res.status(502).json(errorBody(err?.message || "Could not stream audio from YouTube."));
+    if (!res.headersSent) {
+      res.status(502).json(errorBody(err?.message || "Could not stream audio from YouTube."));
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  } finally {
+    res.off("close", onResClose);
   }
 });
 

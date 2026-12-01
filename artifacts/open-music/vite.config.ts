@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from 'vite';
 
 import runtimeErrorOverlay from '@replit/vite-plugin-runtime-error-modal';
 import { searchYouTube } from './src/lib/youtube';
-import { handleYouTubeStream } from './src/lib/youtube-stream';
+import { handleYouTubePrefetch, handleYouTubeStream } from './src/lib/youtube-stream';
 
 const rawPort = process.env.PORT || '5173';
 const port = Number(rawPort);
@@ -46,6 +46,23 @@ function youtubeApiPlugin(): Plugin {
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify({ error: error.message || 'YouTube search failed' }));
         }
+      });
+
+      server.middlewares.use(async (req, res, next) => {
+        if (!req.url?.startsWith('/api/youtube/prefetch')) {
+          return next();
+        }
+        const url = new URL(req.url, 'http://localhost');
+        const ids = (url.searchParams.get('ids') || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const warmCount = Math.max(0, Math.min(3, Number(url.searchParams.get('warm') || '1') || 0));
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        void handleYouTubePrefetch(ids, warmCount);
+        res.end(JSON.stringify({ ok: true, count: Math.min(ids.length, 5) }));
       });
 
       server.middlewares.use(async (req, res, next) => {

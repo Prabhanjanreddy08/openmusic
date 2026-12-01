@@ -6,22 +6,25 @@ const router: IRouter = Router();
 const CACHE_TTL = 5 * 60_000;
 const CACHE_LIMIT = 120;
 const CHUNK_SIZE = 1024 * 1024;
-const GET_INFO_TIMEOUT_MS = 12_000;
-const CHUNK_TIMEOUT_MS = 15_000;
+const WARM_HEAD_SIZE = 256 * 1024;
+const GET_INFO_TIMEOUT_MS = 8_000;
+const CHUNK_TIMEOUT_MS = 12_000;
 const STREAM_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 const responseCache = new Map<string, { createdAt: number; data: ReturnType<typeof SearchYouTubeResponse.parse> }>();
 
-const ytdl = new Ytdl();
+const ytdl = new Ytdl({ timeoutMs: GET_INFO_TIMEOUT_MS });
 interface CachedAudioStream {
   url: string;
   mimeType: string;
   contentLength?: number;
   expiresAt: number;
+  headChunk?: Uint8Array;
 }
 const streamUrlCache = new Map<string, CachedAudioStream>();
 const inFlightInfo = new Map<string, Promise<CachedAudioStream | null>>();
+const inFlightWarm = new Map<string, Promise<void>>();
 
 async function getStreamInfo(id: string, forceRefresh = false): Promise<CachedAudioStream | null> {
   if (!forceRefresh) {
@@ -35,39 +38,80 @@ async function getStreamInfo(id: string, forceRefresh = false): Promise<CachedAu
   if (existing) return existing;
 
   const promise = (async () => {
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      const timer = setTimeout(() => reject(new Error("YouTube metadata lookup timed out")), GET_INFO_TIMEOUT_MS);
-      timer.unref?.();
-    });
-    const info = await Promise.race([ytdl.getInfo(id), timeoutPromise]);
-    const audioFormats = info.formats.filter((f) => f.hasAudio && !f.hasVideo && f.url);
-    if (!audioFormats.length) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), GET_INFO_TIMEOUT_MS);
+    timer.unref?.();
+    try {
+      const info = await ytdl.getInfo(id, { signal: controller.signal });
+      const audioFormats = info.formats.filter((f) => f.hasAudio && !f.hasVideo && f.url);
+      if (!audioFormats.length) return null;
 
-    const mp4Audio = audioFormats
-      .filter((f) => f.container === "mp4" || f.mimeType?.includes("audio/mp4"))
-      .sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
-    const best = mp4Audio || audioFormats.sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
-    if (!best?.url) return null;
+      const mp4Audio = audioFormats
+        .filter((f) => f.container === "mp4" || f.mimeType?.includes("audio/mp4"))
+        .sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
+      const best = mp4Audio || audioFormats.sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
+      if (!best?.url) return null;
 
-    const parsedLength = best.contentLength ? Number(best.contentLength) : undefined;
-    const item: CachedAudioStream = {
-      url: best.url,
-      mimeType: best.mimeType || "audio/mp4",
-      contentLength: parsedLength && Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : undefined,
-      expiresAt: Date.now() + 2 * 3600_000,
-    };
-    streamUrlCache.set(id, item);
-    if (streamUrlCache.size > 200) {
-      const oldest = streamUrlCache.keys().next().value;
-      if (oldest) streamUrlCache.delete(oldest);
+      const parsedLength = best.contentLength ? Number(best.contentLength) : undefined;
+      const item: CachedAudioStream = {
+        url: best.url,
+        mimeType: best.mimeType || "audio/mp4",
+        contentLength: parsedLength && Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : undefined,
+        expiresAt: Date.now() + 2 * 3600_000,
+      };
+      streamUrlCache.set(id, item);
+      if (streamUrlCache.size > 200) {
+        const oldest = streamUrlCache.keys().next().value;
+        if (oldest) streamUrlCache.delete(oldest);
+      }
+      return item;
+    } finally {
+      clearTimeout(timer);
     }
-    return item;
   })().finally(() => {
     inFlightInfo.delete(id);
   });
 
   inFlightInfo.set(id, promise);
   return promise;
+}
+
+async function prefetchStream(id: string, warmHead = false): Promise<void> {
+  const info = await getStreamInfo(id).catch(() => null);
+  if (!info || !warmHead || info.headChunk) return;
+
+  const existing = inFlightWarm.get(id);
+  if (existing) return existing;
+
+  const p = (async () => {
+    try {
+      const end = info.contentLength ? Math.min(WARM_HEAD_SIZE - 1, info.contentLength - 1) : WARM_HEAD_SIZE - 1;
+      const resp = await fetch(info.url, {
+        headers: { "User-Agent": STREAM_USER_AGENT, Range: `bytes=0-${end}` },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok && resp.status !== 206) {
+        await resp.body?.cancel().catch(() => {});
+        return;
+      }
+      const crHeader = resp.headers.get("content-range");
+      const totalFromRange = crHeader ? Number(/\/(\d+)$/.exec(crHeader)?.[1]) : NaN;
+      if (Number.isFinite(totalFromRange) && totalFromRange > 0 && !info.contentLength) {
+        info.contentLength = totalFromRange;
+      }
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      if (buf.byteLength > 0) {
+        info.headChunk = buf;
+      }
+    } catch {
+      // best effort
+    }
+  })().finally(() => {
+    inFlightWarm.delete(id);
+  });
+
+  inFlightWarm.set(id, p);
+  return p;
 }
 
 function errorBody(error: string): ErrorResponse {
@@ -216,6 +260,19 @@ router.get("/youtube/search", async (req, res): Promise<void> => {
   }
 });
 
+router.get("/youtube/prefetch", (req, res): void => {
+  const rawIds = typeof req.query.ids === "string" ? req.query.ids : "";
+  const ids = [...new Set(rawIds.split(",").map((s) => s.trim()).filter((id) => /^[\w-]{6,16}$/.test(id)))].slice(0, 5);
+  const warmCount = Math.max(0, Math.min(3, Number(req.query.warm || "1") || 0));
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.json({ ok: true, count: ids.length });
+  void (async () => {
+    for (let i = 0; i < ids.length; i++) {
+      await prefetchStream(ids[i], i < warmCount);
+    }
+  })();
+});
+
 router.get("/youtube/stream", async (req, res): Promise<void> => {
   const id = typeof req.query.id === "string" ? req.query.id.trim() : "";
   if (!id || !/^[\w-]{6,16}$/.test(id)) {
@@ -272,6 +329,88 @@ router.get("/youtube/stream", async (req, res): Promise<void> => {
         headers: { "User-Agent": STREAM_USER_AGENT, Range: `bytes=${s}-${e}` },
         signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(CHUNK_TIMEOUT_MS)]),
       });
+
+    const cachedHead = cached.headChunk;
+    if (cachedHead && start < cachedHead.byteLength) {
+      const finalEnd = end !== undefined
+        ? (totalKnown !== undefined ? Math.min(end, totalKnown - 1) : end)
+        : (totalKnown !== undefined ? totalKnown - 1 : undefined);
+
+      res.status(hasRange ? 206 : 200);
+      res.setHeader("Content-Type", cached.mimeType || "audio/mp4");
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
+      res.setHeader("Cache-Control", "public, max-age=3600");
+
+      if (hasRange && finalEnd !== undefined && totalKnown !== undefined) {
+        res.setHeader("Content-Range", `bytes ${start}-${finalEnd}/${totalKnown}`);
+        res.setHeader("Content-Length", String(finalEnd - start + 1));
+      } else if (!hasRange && totalKnown !== undefined) {
+        res.setHeader("Content-Length", String(totalKnown));
+      }
+
+      if (req.method === "HEAD") {
+        res.end();
+        return;
+      }
+
+      const headSliceEnd = finalEnd !== undefined
+        ? Math.min(finalEnd + 1, cachedHead.byteLength)
+        : cachedHead.byteLength;
+      if (!res.write(cachedHead.subarray(start, headSliceEnd)) && !res.writableEnded && !res.destroyed) {
+        await new Promise<void>((resolve) => {
+          const doneWait = () => { res.off("drain", doneWait); res.off("close", doneWait); resolve(); };
+          res.once("drain", doneWait);
+          res.once("close", doneWait);
+        });
+      }
+      if (res.writableEnded || res.destroyed) return;
+
+      let cursor = start + (headSliceEnd - start);
+      while (finalEnd !== undefined && cursor <= finalEnd && !abortController.signal.aborted) {
+        const nextEnd = Math.min(cursor + CHUNK_SIZE - 1, finalEnd);
+        let resp = await fetchChunk(cached.url, cursor, nextEnd);
+        if (resp.status === 403 || resp.status === 410) {
+          await resp.body?.cancel().catch(() => {});
+          const refreshed = await getStreamInfo(id, true);
+          if (!refreshed) break;
+          cached = refreshed;
+          resp = await fetchChunk(cached.url, cursor, nextEnd);
+        }
+        if (!resp.ok && resp.status !== 206) {
+          await resp.body?.cancel().catch(() => {});
+          break;
+        }
+        if (resp.body) {
+          const reader = resp.body.getReader();
+          try {
+            while (!abortController.signal.aborted) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                cursor += value.byteLength;
+                if (!res.write(value) && !res.writableEnded && !res.destroyed) {
+                  await new Promise<void>((resolve) => {
+                    const doneWait = () => { res.off("drain", doneWait); res.off("close", doneWait); resolve(); };
+                    res.once("drain", doneWait);
+                    res.once("close", doneWait);
+                  });
+                }
+                if (res.writableEnded || res.destroyed) {
+                  await reader.cancel().catch(() => {});
+                  return;
+                }
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        }
+      }
+      if (!res.writableEnded) res.end();
+      return;
+    }
 
     const firstEnd = end !== undefined ? Math.min(start + CHUNK_SIZE - 1, end) : start + CHUNK_SIZE - 1;
     let upstream = await fetchChunk(cached.url, start, firstEnd);

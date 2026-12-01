@@ -378,3 +378,32 @@ export async function searchMusic(query: string, filters: SearchFilters, signal?
 
 export const emptyFilters: SearchFilters = { language: '', artist: '', album: '', genre: '', source: '' };
 
+const prefetchedStreamIds = new Set<string>();
+
+export function prefetchYouTubeTracks(tracks: Track[], warmCount = 1, onlyLocal = false): void {
+  if (typeof window === 'undefined' || !tracks.length) return;
+  const apiBase = getApiBaseUrl();
+  if (onlyLocal && apiBase) return;
+
+  const ids: string[] = [];
+  for (const track of tracks) {
+    if (track.source !== 'YouTube' && !track.id.startsWith('yt:')) continue;
+    const videoId = track.providerId || track.id.replace(/^yt:/, '');
+    if (!videoId || prefetchedStreamIds.has(videoId)) continue;
+    prefetchedStreamIds.add(videoId);
+    ids.push(videoId);
+    if (ids.length >= 4) break;
+  }
+
+  if (prefetchedStreamIds.size > 300) {
+    prefetchedStreamIds.clear();
+  }
+  if (!ids.length) return;
+
+  const params = new URLSearchParams({
+    ids: ids.join(','),
+    warm: String(Math.max(0, Math.min(warmCount, ids.length))),
+  });
+  void fetch(`${apiBase}/api/youtube/prefetch?${params}`).catch(() => {});
+}
+

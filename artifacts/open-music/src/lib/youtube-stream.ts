@@ -6,18 +6,23 @@ export interface CachedAudioStream {
   mimeType: string;
   contentLength?: number;
   expiresAt: number;
+  headChunk?: Uint8Array;
 }
 
 const CHUNK_SIZE = 1024 * 1024; // 1 MB bounded chunks avoid YouTube's ~32 KB/s open-range throttle
+const WARM_HEAD_SIZE = 256 * 1024; // 256 KB instant-start buffer (~16s of 128kbps AAC)
 const CACHE_TTL_MS = 2 * 3600_000;
-const GET_INFO_TIMEOUT_MS = 12_000;
-const CHUNK_TIMEOUT_MS = 15_000;
+const GET_INFO_TIMEOUT_MS = 8_000;
+const CHUNK_TIMEOUT_MS = 12_000;
+const MAX_STREAM_CACHE = 200;
+const MAX_WARM_HEADS = 20;
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
-const ytdl = new Ytdl();
+const ytdl = new Ytdl({ timeoutMs: GET_INFO_TIMEOUT_MS });
 const streamUrlCache = new Map<string, CachedAudioStream>();
 const inFlightInfo = new Map<string, Promise<CachedAudioStream | null>>();
+const inFlightWarm = new Map<string, Promise<void>>();
 
 function pickBestAudioFormat(info: Awaited<ReturnType<Ytdl['getInfo']>>) {
   const audioFormats = info.formats.filter((f) => f.hasAudio && !f.hasVideo && f.url);
@@ -28,29 +33,46 @@ function pickBestAudioFormat(info: Awaited<ReturnType<Ytdl['getInfo']>>) {
   return mp4Audio || audioFormats.sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0))[0];
 }
 
-async function fetchStreamInfo(id: string): Promise<CachedAudioStream | null> {
-  const infoPromise = ytdl.getInfo(id);
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    const timer = setTimeout(() => reject(new Error('YouTube metadata lookup timed out')), GET_INFO_TIMEOUT_MS);
-    timer.unref?.();
-  });
-  const info = await Promise.race([infoPromise, timeoutPromise]);
-  const best = pickBestAudioFormat(info);
-  if (!best?.url) return null;
-
-  const parsedLength = best.contentLength ? Number(best.contentLength) : undefined;
-  const item: CachedAudioStream = {
-    url: best.url,
-    mimeType: best.mimeType || 'audio/mp4',
-    contentLength: parsedLength && Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : undefined,
-    expiresAt: Date.now() + CACHE_TTL_MS,
-  };
-  streamUrlCache.set(id, item);
-  if (streamUrlCache.size > 200) {
-    const oldest = streamUrlCache.keys().next().value;
-    if (oldest) streamUrlCache.delete(oldest);
+function evictWarmHeadsIfNeeded() {
+  let warmCount = 0;
+  for (const entry of streamUrlCache.values()) {
+    if (entry.headChunk) warmCount++;
   }
-  return item;
+  if (warmCount <= MAX_WARM_HEADS) return;
+  for (const entry of streamUrlCache.values()) {
+    if (entry.headChunk) {
+      entry.headChunk = undefined;
+      warmCount--;
+      if (warmCount <= MAX_WARM_HEADS) break;
+    }
+  }
+}
+
+async function fetchStreamInfo(id: string): Promise<CachedAudioStream | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GET_INFO_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const info = await ytdl.getInfo(id, { signal: controller.signal });
+    const best = pickBestAudioFormat(info);
+    if (!best?.url) return null;
+
+    const parsedLength = best.contentLength ? Number(best.contentLength) : undefined;
+    const item: CachedAudioStream = {
+      url: best.url,
+      mimeType: best.mimeType || 'audio/mp4',
+      contentLength: parsedLength && Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : undefined,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+    };
+    streamUrlCache.set(id, item);
+    if (streamUrlCache.size > MAX_STREAM_CACHE) {
+      const oldest = streamUrlCache.keys().next().value;
+      if (oldest) streamUrlCache.delete(oldest);
+    }
+    return item;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function getStreamInfo(id: string, forceRefresh = false): Promise<CachedAudioStream | null> {
@@ -73,6 +95,60 @@ export async function getStreamInfo(id: string, forceRefresh = false): Promise<C
   return promise;
 }
 
+export async function prefetchStream(id: string, warmHead = false): Promise<void> {
+  const info = await getStreamInfo(id).catch(() => null);
+  if (!info || !warmHead || info.headChunk) return;
+
+  const existingWarm = inFlightWarm.get(id);
+  if (existingWarm) return existingWarm;
+
+  const warmPromise = (async () => {
+    try {
+      const end = info.contentLength ? Math.min(WARM_HEAD_SIZE - 1, info.contentLength - 1) : WARM_HEAD_SIZE - 1;
+      const resp = await fetch(info.url, {
+        headers: {
+          'User-Agent': USER_AGENT,
+          Range: `bytes=0-${end}`,
+        },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok && resp.status !== 206) {
+        await resp.body?.cancel().catch(() => {});
+        return;
+      }
+      const total = info.contentLength || parseTotalFromContentRange(resp.headers.get('content-range'));
+      if (total && !info.contentLength) info.contentLength = total;
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      if (buf.byteLength > 0) {
+        info.headChunk = buf;
+        evictWarmHeadsIfNeeded();
+      }
+    } catch {
+      // Best-effort warm cache
+    }
+  })().finally(() => {
+    inFlightWarm.delete(id);
+  });
+
+  inFlightWarm.set(id, warmPromise);
+  return warmPromise;
+}
+
+export async function handleYouTubePrefetch(ids: string[], warmCount: number): Promise<void> {
+  const uniqueIds = [...new Set(ids.filter((id) => /^[\w-]{6,16}$/.test(id)))].slice(0, 5);
+  // Small concurrency limit to avoid overwhelming YouTube or CPU
+  const concurrency = 2;
+  let index = 0;
+  const workers = Array.from({ length: Math.min(concurrency, uniqueIds.length) }, async () => {
+    while (index < uniqueIds.length) {
+      const currentIdx = index++;
+      const id = uniqueIds[currentIdx];
+      await prefetchStream(id, currentIdx < warmCount);
+    }
+  });
+  await Promise.allSettled(workers);
+}
+
 function parseRangeHeader(
   rangeHeader: string | undefined,
   totalLength?: number
@@ -93,7 +169,6 @@ function parseRangeHeader(
   let start: number;
   let end: number | undefined;
   if (!rawStart && rawEnd) {
-    // Suffix range bytes=-N
     if (!totalLength) {
       return { start: 0, end: undefined, hasRange: true, invalid: false };
     }
@@ -198,6 +273,83 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
       return;
     }
 
+    // Fast path: serve cached head chunk from RAM immediately if request starts inside it
+    const cachedHead = streamInfo.headChunk;
+    if (cachedHead && parsed.start < cachedHead.byteLength) {
+      const totalLength = streamInfo.contentLength;
+      const finalEnd =
+        parsed.end !== undefined
+          ? totalLength !== undefined
+            ? Math.min(parsed.end, totalLength - 1)
+            : parsed.end
+          : totalLength !== undefined
+            ? totalLength - 1
+            : undefined;
+
+      res.statusCode = parsed.hasRange ? 206 : 200;
+      res.setHeader('Content-Type', streamInfo.mimeType || 'audio/mp4');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+
+      if (parsed.hasRange && finalEnd !== undefined && totalLength !== undefined) {
+        res.setHeader('Content-Range', `bytes ${parsed.start}-${finalEnd}/${totalLength}`);
+        res.setHeader('Content-Length', String(finalEnd - parsed.start + 1));
+      } else if (!parsed.hasRange && totalLength !== undefined) {
+        res.setHeader('Content-Length', String(totalLength));
+      }
+
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+
+      const headSliceEnd = finalEnd !== undefined
+        ? Math.min(finalEnd + 1, cachedHead.byteLength)
+        : cachedHead.byteLength;
+      const ok = await writeChunkWithBackpressure(res, cachedHead.subarray(parsed.start, headSliceEnd));
+      if (!ok) return;
+
+      let cursor = parsed.start + (headSliceEnd - parsed.start);
+      while (finalEnd !== undefined && cursor <= finalEnd && !abortController.signal.aborted) {
+        const nextEnd = Math.min(cursor + CHUNK_SIZE - 1, finalEnd);
+        let resp = await fetchBoundedChunk(streamInfo.url, cursor, nextEnd, abortController.signal);
+        if (resp.status === 403 || resp.status === 410) {
+          await resp.body?.cancel().catch(() => {});
+          const refreshed = await getStreamInfo(id, true);
+          if (!refreshed) break;
+          streamInfo = refreshed;
+          resp = await fetchBoundedChunk(streamInfo.url, cursor, nextEnd, abortController.signal);
+        }
+        if (!resp.ok && resp.status !== 206) {
+          await resp.body?.cancel().catch(() => {});
+          break;
+        }
+        if (resp.body) {
+          const reader = resp.body.getReader();
+          try {
+            while (!abortController.signal.aborted) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                cursor += value.byteLength;
+                const writeOk = await writeChunkWithBackpressure(res, value);
+                if (!writeOk) {
+                  await reader.cancel().catch(() => {});
+                  return;
+                }
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        }
+      }
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
     const firstChunkEnd =
       parsed.end !== undefined
         ? Math.min(parsed.start + CHUNK_SIZE - 1, parsed.end)
@@ -261,6 +413,9 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
 
     let cursor = parsed.start;
     let currentResp: Response | null = firstResp;
+    const shouldSaveHead = parsed.start === 0 && !streamInfo.headChunk;
+    const headChunks: Uint8Array[] = [];
+    let headBytes = 0;
 
     while (currentResp && !abortController.signal.aborted) {
       if (currentResp.body) {
@@ -270,6 +425,21 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
             const { done, value } = await reader.read();
             if (done) break;
             if (value && value.byteLength > 0) {
+              if (shouldSaveHead && headBytes < WARM_HEAD_SIZE) {
+                const take = Math.min(value.byteLength, WARM_HEAD_SIZE - headBytes);
+                headChunks.push(value.subarray(0, take));
+                headBytes += take;
+                if (headBytes >= WARM_HEAD_SIZE) {
+                  const combined = new Uint8Array(headBytes);
+                  let offset = 0;
+                  for (const part of headChunks) {
+                    combined.set(part, offset);
+                    offset += part.byteLength;
+                  }
+                  streamInfo.headChunk = combined;
+                  evictWarmHeadsIfNeeded();
+                }
+              }
               cursor += value.byteLength;
               const ok = await writeChunkWithBackpressure(res, value);
               if (!ok) {

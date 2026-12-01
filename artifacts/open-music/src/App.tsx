@@ -10,7 +10,7 @@ import {
   VolumeX, X, Shuffle, Repeat, Repeat1, ChevronDown, ExternalLink, Clock3, Trash2,
   ListPlus, ArrowLeft, Check, AlertCircle, Headphones, Loader2,
 } from 'lucide-react';
-import { emptyFilters, searchMusic, prefetchYouTubeTracks, SearchProviderError, getApiBaseUrl, type SearchFilters, type Track } from '@/lib/source';
+import { emptyFilters, searchMusic, prefetchYouTubeTracks, shouldUseDirectAudioProxy, SearchProviderError, getApiBaseUrl, type SearchFilters, type Track } from '@/lib/source';
 import { App as CapApp } from '@capacitor/app';
 import {
   NativeAudio,
@@ -95,6 +95,8 @@ function MusicProvider({ children }: { children: ReactNode }) {
   const [audio, setAudio] = useState<HTMLAudioElement | null>(null);
   const userPausedRef = useRef(false);
   const ytPlayerRef = useRef<any>(null);
+  const ytPlayerReadyRef = useRef(false);
+  const activePlayerRef = useRef<'audio' | 'yt' | null>(null);
   const pendingVideoRef = useRef<string | null>(null);
   const playAttemptRef = useRef(0);
   const fallbackTimerRef = useRef<number | null>(null);
@@ -162,16 +164,19 @@ function MusicProvider({ children }: { children: ReactNode }) {
         },
         events: {
           onReady: (event: any) => {
+            ytPlayerReadyRef.current = true;
             event.target.setVolume(local.volume * 100);
             if (local.muted) event.target.mute();
             if (pendingVideoRef.current) {
               const vid = pendingVideoRef.current;
               pendingVideoRef.current = null;
+              activePlayerRef.current = 'yt';
               event.target.loadVideoById(vid);
               event.target.playVideo();
             }
           },
           onStateChange: (event: any) => {
+            if (activePlayerRef.current !== 'yt') return;
             if (event.data === 1) {
               userPausedRef.current = false;
               setBuffering(false);
@@ -205,6 +210,7 @@ function MusicProvider({ children }: { children: ReactNode }) {
             }
           },
           onError: () => {
+            if (activePlayerRef.current !== 'yt') return;
             setBuffering(false);
             setPlaying(false);
             setPlaybackError('This track could not be played. Skipping to next track...');
@@ -225,7 +231,7 @@ function MusicProvider({ children }: { children: ReactNode }) {
 
   // Poll YouTube player time
   useEffect(() => {
-    if (!playing) return;
+    if (!playing || activePlayerRef.current !== 'yt') return;
     const isYT = current?.source === 'YouTube' || current?.id?.startsWith('yt:');
     if (!isYT) return;
     const timer = setInterval(() => {
@@ -281,13 +287,17 @@ function MusicProvider({ children }: { children: ReactNode }) {
       const isYT = currentTrack?.source === 'YouTube' || currentTrack?.id.startsWith('yt:');
       if (isYT && currentTrack && !userPausedRef.current) {
         const videoId = currentTrack.providerId || currentTrack.id.replace(/^yt:/, '');
-        if (ytPlayerRef.current?.loadVideoById) {
+        activePlayerRef.current = 'yt';
+        if (ytPlayerReadyRef.current && ytPlayerRef.current?.loadVideoById) {
           try {
             ytPlayerRef.current.loadVideoById(videoId);
             ytPlayerRef.current.playVideo();
             setPlaying(true);
             return;
           } catch {}
+        } else {
+          pendingVideoRef.current = videoId;
+          return;
         }
       }
       setBuffering(false);
@@ -426,6 +436,8 @@ function MusicProvider({ children }: { children: ReactNode }) {
     const playableTrack: Track = { ...track, audioUrl: streamUrl };
 
     if (isNativePlatform()) {
+      activePlayerRef.current = 'audio';
+      pendingVideoRef.current = null;
       if (audio) {
         audio.pause();
         audio.removeAttribute('src');
@@ -439,15 +451,40 @@ function MusicProvider({ children }: { children: ReactNode }) {
         if (success) {
           setPlaying(true);
         } else {
+          setBuffering(false);
           setPlaying(false);
           setPlaybackError('Playback could not start. Try another recording.');
         }
       }).catch(() => {
         if (playAttemptRef.current !== attemptId) return;
+        setBuffering(false);
         setPlaying(false);
         setPlaybackError('Playback could not start. Try another recording.');
       });
+    } else if (isYT && !shouldUseDirectAudioProxy()) {
+      // On deployed public web (e.g. Vercel), play directly via YouTube's browser player
+      // instead of routing through a cloud proxy that YouTube throttles/bot-blocks.
+      activePlayerRef.current = 'yt';
+      if (audio) {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      }
+      if (ytPlayerReadyRef.current && ytPlayerRef.current?.loadVideoById) {
+        pendingVideoRef.current = null;
+        try {
+          ytPlayerRef.current.loadVideoById(videoId);
+          ytPlayerRef.current.playVideo();
+          setPlaying(true);
+        } catch {
+          pendingVideoRef.current = videoId;
+        }
+      } else {
+        pendingVideoRef.current = videoId;
+      }
     } else if (audio) {
+      activePlayerRef.current = 'audio';
+      pendingVideoRef.current = null;
       if (ytPlayerRef.current?.pauseVideo) {
         try { ytPlayerRef.current.pauseVideo(); } catch {}
       }
@@ -456,15 +493,20 @@ function MusicProvider({ children }: { children: ReactNode }) {
         fallbackTimerRef.current = window.setTimeout(() => {
           fallbackTimerRef.current = null;
           if (playAttemptRef.current !== attemptId || userPausedRef.current) return;
-          if (audio.readyState < 2 && audio.paused && ytPlayerRef.current?.loadVideoById) {
+          if (audio.readyState < 2 && audio.paused) {
             audio.pause();
             audio.removeAttribute('src');
             audio.load();
-            try {
-              ytPlayerRef.current.loadVideoById(videoId);
-              ytPlayerRef.current.playVideo();
-              setPlaying(true);
-            } catch {}
+            activePlayerRef.current = 'yt';
+            if (ytPlayerReadyRef.current && ytPlayerRef.current?.loadVideoById) {
+              try {
+                ytPlayerRef.current.loadVideoById(videoId);
+                ytPlayerRef.current.playVideo();
+                setPlaying(true);
+              } catch {}
+            } else {
+              pendingVideoRef.current = videoId;
+            }
           }
         }, 3_000);
       }
@@ -478,13 +520,19 @@ function MusicProvider({ children }: { children: ReactNode }) {
         clearFallbackTimer();
         if (error instanceof DOMException && error.name === 'AbortError') return;
         // Fallback to IFrame player if direct stream fails
-        if (isYT && ytPlayerRef.current?.loadVideoById) {
-          try {
-            ytPlayerRef.current.loadVideoById(videoId);
-            ytPlayerRef.current.playVideo();
-            setPlaying(true);
+        if (isYT) {
+          activePlayerRef.current = 'yt';
+          if (ytPlayerReadyRef.current && ytPlayerRef.current?.loadVideoById) {
+            try {
+              ytPlayerRef.current.loadVideoById(videoId);
+              ytPlayerRef.current.playVideo();
+              setPlaying(true);
+              return;
+            } catch {}
+          } else {
+            pendingVideoRef.current = videoId;
             return;
-          } catch {}
+          }
         }
         setBuffering(false);
         setPlaying(false);
@@ -689,8 +737,11 @@ function MusicProvider({ children }: { children: ReactNode }) {
       ['play', () => {
         userPausedRef.current = false;
         const currentAudio = playbackRef.current.audio;
-        if (currentAudio && currentAudio.paused) void currentAudio.play().catch(() => {});
-        if (ytPlayerRef.current?.playVideo) ytPlayerRef.current.playVideo();
+        if (activePlayerRef.current === 'yt') {
+          if (ytPlayerRef.current?.playVideo) ytPlayerRef.current.playVideo();
+        } else if (currentAudio && currentAudio.paused) {
+          void currentAudio.play().catch(() => {});
+        }
         setPlaying(true);
       }],
       ['pause', () => {

@@ -239,6 +239,28 @@ export async function searchOpenverse(query: string, signal?: AbortSignal, page 
 
 const youtubeCache = new Map<string, CacheEntry>();
 
+export function isLocalStreamHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host.endsWith('.local')) {
+    return true;
+  }
+  if (/^10\./.test(host) || /^192\.168\./.test(host)) return true;
+  const m172 = /^172\.(\d+)\./.exec(host);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+export function shouldUseDirectAudioProxy(): boolean {
+  if (isNativePlatform()) return true;
+  if (import.meta.env.VITE_USE_AUDIO_PROXY === 'true') return true;
+  if (import.meta.env.VITE_USE_AUDIO_PROXY === 'false') return false;
+  return isLocalStreamHost();
+}
+
 export function getApiBaseUrl(): string {
   const envUrl = import.meta.env.VITE_API_URL;
   if (envUrl) return envUrl.replace(/\/$/, '');
@@ -382,6 +404,7 @@ const prefetchedStreamIds = new Set<string>();
 
 export function prefetchYouTubeTracks(tracks: Track[], warmCount = 1, onlyLocal = false): void {
   if (typeof window === 'undefined' || !tracks.length) return;
+  if (!shouldUseDirectAudioProxy()) return;
   const apiBase = getApiBaseUrl();
   if (onlyLocal && apiBase) return;
 

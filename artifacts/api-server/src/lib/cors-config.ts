@@ -28,6 +28,9 @@ export function isAllowedOrigin(origin: string | undefined): boolean {
       if (host === "localhost" || host === "127.0.0.1" || host === "[::1]") {
         return true;
       }
+      if (parsed.protocol === "https:" && host.endsWith(".vercel.app")) {
+        return true;
+      }
       if (
         process.env.NODE_ENV !== "production" &&
         (/^192\.168\.\d+\.\d+$/.test(host) || /^10\.\d+\.\d+\.\d+$/.test(host))

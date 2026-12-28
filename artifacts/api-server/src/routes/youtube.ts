@@ -9,19 +9,19 @@ const VIDEO_ID_REGEX = /^[\w-]{6,16}$/;
 
 const searchLimiter = createRateLimiter({
   windowMs: 60_000,
-  maxRequests: 60,
+  maxRequests: 180,
   message: "Too many search requests. Please wait a moment and try again.",
 });
 
 const streamLimiter = createRateLimiter({
   windowMs: 60_000,
-  maxRequests: 120,
+  maxRequests: 300,
   message: "Too many stream requests. Please slow down.",
 });
 
 const prefetchLimiter = createRateLimiter({
   windowMs: 60_000,
-  maxRequests: 40,
+  maxRequests: 120,
   message: "Too many prefetch requests.",
 });
 

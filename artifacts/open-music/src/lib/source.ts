@@ -237,7 +237,21 @@ export async function searchOpenverse(query: string, signal?: AbortSignal, page 
   return result;
 }
 
-const youtubeCache = new Map<string, CacheEntry>();
+const youtubeCache = new Map<string, { at: number; result: SearchPage & { nextPageToken?: string } }>();
+const youtubePageTokens = new Map<string, string>();
+
+export function safeExternalUrl(url: string | undefined | null): string {
+  if (!url) return '';
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
 
 export function isLocalStreamHost(): boolean {
   if (typeof window === 'undefined') return false;
@@ -255,10 +269,8 @@ export function isLocalStreamHost(): boolean {
 }
 
 export function shouldUseDirectAudioProxy(): boolean {
-  if (isNativePlatform()) return true;
-  if (import.meta.env.VITE_USE_AUDIO_PROXY === 'true') return true;
   if (import.meta.env.VITE_USE_AUDIO_PROXY === 'false') return false;
-  return isLocalStreamHost();
+  return true;
 }
 
 export function getApiBaseUrl(): string {
@@ -296,11 +308,19 @@ export async function searchYouTubeTracks(
     }
   }
 
-  const cacheKey = `${searchText.toLowerCase()}|${page}`;
+  const baseKey = searchText.toLowerCase();
+  const cacheKey = `${baseKey}|${page}`;
   const cached = youtubeCache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL) return cached.result;
 
   const params = new URLSearchParams({ q: searchText });
+  if (page > 1) {
+    const prevToken = youtubePageTokens.get(`${baseKey}|${page - 1}`);
+    if (!prevToken) {
+      return { tracks: [], hasMore: false };
+    }
+    params.set('pageToken', prevToken);
+  }
   const apiBase = getApiBaseUrl();
   const response = await fetch(`${apiBase}/api/youtube/search?${params}`, { signal });
   if (!response.ok) {
@@ -345,11 +365,18 @@ export async function searchYouTubeTracks(
     };
   });
 
+  if (payload.nextPageToken) {
+    youtubePageTokens.set(cacheKey, payload.nextPageToken);
+  }
   const result: SearchPage = {
     tracks,
-    hasMore: Boolean(payload.nextPageToken) || tracks.length >= 10,
+    hasMore: Boolean(payload.nextPageToken),
   };
-  cacheResult(youtubeCache, cacheKey, result);
+  youtubeCache.set(cacheKey, { at: Date.now(), result });
+  if (youtubeCache.size > 80) {
+    const oldest = youtubeCache.keys().next().value;
+    if (oldest !== undefined) youtubeCache.delete(oldest);
+  }
   return result;
 }
 
@@ -362,15 +389,27 @@ export async function searchMusic(query: string, filters: SearchFilters, signal?
     return searchOpenverse(openverseQuery, signal, page);
   }
 
-  // Default: Search YouTube first
-  try {
-    const ytResult = await searchYouTubeTracks(query, filters, signal, page);
-    if (ytResult.tracks.length > 0) {
-      return ytResult;
+  // Default: Search YouTube first (with one quick retry for transient cold-start/502 errors)
+  let ytError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const ytResult = await searchYouTubeTracks(query, filters, signal, page);
+      if (ytResult.tracks.length > 0 || filters.source === 'YouTube') {
+        return ytResult;
+      }
+      break;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      ytError = error;
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        if (signal?.aborted) throw new DOMException('Search cancelled', 'AbortError');
+      }
     }
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    // If YouTube search fails, fall back to Archive/Openverse
+  }
+
+  if (filters.source === 'YouTube' && ytError) {
+    throw ytError instanceof Error ? ytError : new Error('YouTube search is temporarily unavailable.');
   }
 
   const providers = ['archive', 'openverse'];
@@ -382,6 +421,7 @@ export async function searchMusic(query: string, filters: SearchFilters, signal?
   if (signal?.aborted) throw new DOMException('Search cancelled', 'AbortError');
   const successes = outcomes.filter((result): result is PromiseFulfilledResult<SearchPage> => result.status === 'fulfilled');
   if (!successes.length) {
+    if (ytError) throw ytError instanceof Error ? ytError : new Error('YouTube search is temporarily unavailable.');
     const firstFailure = outcomes.find((result): result is PromiseRejectedResult => result.status === 'rejected');
     throw firstFailure?.reason || new Error('The music sources are unavailable.');
   }
@@ -395,6 +435,13 @@ export async function searchMusic(query: string, filters: SearchFilters, signal?
     return languageMatch && artistMatch && albumMatch && genreMatch;
   });
   const ordered = filtered.slice(0, PAGE_SIZE * providers.length);
+  if (ytError) {
+    throw new SearchProviderError(
+      'YouTube search is temporarily unavailable; showing open-archive results instead.',
+      ordered,
+      hasMore,
+    );
+  }
   return { tracks: ordered, hasMore };
 }
 

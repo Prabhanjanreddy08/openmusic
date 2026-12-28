@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from 'vite';
 
 import runtimeErrorOverlay from '@replit/vite-plugin-runtime-error-modal';
 import { searchYouTube } from './src/lib/youtube';
-import { handleYouTubePrefetch, handleYouTubeStream } from './src/lib/youtube-stream';
+import { handleYouTubePrefetch, handleYouTubeStream, setSafeCorsHeaders } from './src/lib/youtube-stream';
 
 const rawPort = process.env.PORT || '5173';
 const port = Number(rawPort);
@@ -26,14 +26,17 @@ function youtubeApiPlugin(): Plugin {
         }
         try {
           const url = new URL(req.url, 'http://localhost');
-          const q = url.searchParams.get('q') || '';
-          const language = url.searchParams.get('language') || undefined;
-          const pageToken = url.searchParams.get('pageToken') || undefined;
+          const q = (url.searchParams.get('q') || '').trim();
+          const rawLang = (url.searchParams.get('language') || '').trim();
+          const language = /^[a-z]{2}$/i.test(rawLang) ? rawLang.toLowerCase() : undefined;
+          const rawToken = url.searchParams.get('pageToken') || '';
+          const pageToken = rawToken && rawToken.length <= 200 ? rawToken : undefined;
 
-          if (!q.trim()) {
+          if (q.length < 2 || q.length > 120) {
             res.statusCode = 400;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'Search query is required' }));
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.end(JSON.stringify({ error: 'Search query must be between 2 and 120 characters' }));
             return;
           }
 
@@ -46,11 +49,13 @@ function youtubeApiPlugin(): Plugin {
           }
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
           res.end(JSON.stringify(result));
-        } catch (error: any) {
+        } catch {
           res.statusCode = 500;
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ error: error.message || 'YouTube search failed' }));
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.end(JSON.stringify({ error: 'YouTube search failed' }));
         }
       });
 
@@ -66,7 +71,8 @@ function youtubeApiPlugin(): Plugin {
         const warmCount = Math.max(0, Math.min(3, Number(url.searchParams.get('warm') || '1') || 0));
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        setSafeCorsHeaders(req, res);
         void handleYouTubePrefetch(ids, warmCount);
         res.end(JSON.stringify({ ok: true, count: Math.min(ids.length, 5) }));
       });

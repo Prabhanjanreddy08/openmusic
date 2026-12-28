@@ -245,7 +245,7 @@ router.get("/youtube/search", searchLimiter, async (req, res): Promise<void> => 
     }
 
     const html = await upstream.text();
-    const match = html.match(/ytInitialData\s*=\s*({.+?});/s);
+    const match = html.match(/ytInitialData\s*=\s*(\{.*?\});\s*<\/script>/s) || html.match(/ytInitialData\s*=\s*(\{.+?\});/s);
     if (!match) {
       res.json(SearchYouTubeResponse.parse({ items: [] }));
       return;

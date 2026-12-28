@@ -131,7 +131,7 @@ export async function searchYouTube(
   }
 
   const html = await res.text();
-  const match = html.match(/ytInitialData\s*=\s*({.+?});/s);
+  const match = html.match(/ytInitialData\s*=\s*(\{.*?\});\s*<\/script>/s) || html.match(/ytInitialData\s*=\s*(\{.+?\});/s);
   if (!match) {
     return { items: [] };
   }

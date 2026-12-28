@@ -43,7 +43,10 @@ const STREAM_USER_AGENT =
 
 const responseCache = new Map<string, { createdAt: number; data: ReturnType<typeof SearchYouTubeResponse.parse> }>();
 
-const ytdl = new Ytdl({ timeoutMs: GET_INFO_TIMEOUT_MS });
+const ytdl = new Ytdl({
+  timeoutMs: GET_INFO_TIMEOUT_MS,
+  ...(process.env.YOUTUBE_COOKIE ? { cookie: process.env.YOUTUBE_COOKIE } : {}),
+});
 interface CachedAudioStream {
   url: string;
   mimeType: string;
@@ -538,13 +541,14 @@ router.get("/youtube/stream", streamLimiter, async (req, res): Promise<void> => 
 
     if (!res.writableEnded) res.end();
   } catch (err: any) {
-    if (abortController.signal.aborted || err?.name === "AbortError") {
+    if (abortController.signal.aborted) {
       if (!res.writableEnded) res.end();
       return;
     }
     req.log?.warn?.({ err, videoId: id }, "Failed to stream YouTube audio");
     if (!res.headersSent) {
-      res.status(502).json(errorBody("Could not stream audio from YouTube."));
+      const status = err?.name === "AbortError" || err?.name === "TimeoutError" ? 504 : 502;
+      res.status(status).json(errorBody("Could not stream audio from YouTube."));
     } else if (!res.writableEnded) {
       res.end();
     }

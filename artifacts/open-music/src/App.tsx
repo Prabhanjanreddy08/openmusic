@@ -10,7 +10,7 @@ import {
   VolumeX, X, Shuffle, Repeat, Repeat1, ChevronDown, ExternalLink, Clock3, Trash2,
   ListPlus, ArrowLeft, Check, AlertCircle, Headphones, Loader2,
 } from 'lucide-react';
-import { emptyFilters, searchMusic, prefetchYouTubeTracks, shouldUseDirectAudioProxy, safeExternalUrl, SearchProviderError, getApiBaseUrl, type SearchFilters, type Track } from '@/lib/source';
+import { emptyFilters, searchMusic, prefetchYouTubeTracks, shouldUseDirectAudioProxy, isLocalStreamHost, safeExternalUrl, SearchProviderError, getApiBaseUrl, type SearchFilters, type Track } from '@/lib/source';
 import { App as CapApp } from '@capacitor/app';
 import {
   NativeAudio,
@@ -209,6 +209,15 @@ function MusicProvider({ children }: { children: ReactNode }) {
                     } catch {}
                   }
                 }, 50);
+                setTimeout(() => {
+                  if (activePlayerRef.current === 'yt' && ytPlayerRef.current?.getPlayerState) {
+                    try {
+                      if (ytPlayerRef.current.getPlayerState() !== 1) {
+                        setPlaying(false);
+                      }
+                    } catch {}
+                  }
+                }, 500);
               }
             } else if (event.data === 0) {
               const { local: snapshot, current: track } = latest.current;
@@ -521,7 +530,7 @@ function MusicProvider({ children }: { children: ReactNode }) {
               pendingVideoRef.current = videoId;
             }
           }
-        }, 3_000);
+        }, isLocalStreamHost() ? 3_000 : 5_000);
       }
       void audio.play().then(() => {
         if (playAttemptRef.current !== attemptId) return;

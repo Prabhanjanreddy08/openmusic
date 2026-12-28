@@ -268,10 +268,8 @@ export function isLocalStreamHost(): boolean {
 }
 
 export function shouldUseDirectAudioProxy(): boolean {
-  if (isNativePlatform()) return true;
-  if (import.meta.env.VITE_USE_AUDIO_PROXY === 'true') return true;
   if (import.meta.env.VITE_USE_AUDIO_PROXY === 'false') return false;
-  return isLocalStreamHost();
+  return true;
 }
 
 export function getApiBaseUrl(): string {

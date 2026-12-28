@@ -499,12 +499,13 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
       res.end();
     }
   } catch (err: any) {
-    if (abortController.signal.aborted || err?.name === 'AbortError') {
+    if (abortController.signal.aborted) {
       if (!res.writableEnded) res.end();
       return;
     }
     if (!res.headersSent) {
-      res.statusCode = 502;
+      const status = err?.name === 'AbortError' || err?.name === 'TimeoutError' ? 504 : 502;
+      res.statusCode = status;
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.end(JSON.stringify({ error: 'Stream error' }));

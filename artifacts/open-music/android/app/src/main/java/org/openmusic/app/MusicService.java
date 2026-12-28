@@ -231,10 +231,20 @@ public class MusicService extends Service implements
                     break;
                 case ACTION_STOP:
                     stopPlayback();
+                    stopSelf();
                     break;
             }
         }
-        return START_NOT_STICKY;
+        return START_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        // Keep foreground media service running if a track is playing or buffering when user swipes away the app
+        if (!isPlaying && !isPrepared) {
+            stopSelf();
+        }
     }
 
     public void setMusicListener(MusicListener listener) {
@@ -254,7 +264,7 @@ public class MusicService extends Service implements
         resetPlayer();
         requestAudioFocus();
 
-        if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(10 * 60 * 1000L);
+        if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
         if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
 
         try {
@@ -275,7 +285,7 @@ public class MusicService extends Service implements
                 listener.onPlaybackStateChanged("buffering");
             }
             updatePlaybackState(PlaybackStateCompat.STATE_BUFFERING, 0);
-            updateNotification();
+            startForeground(NOTIFICATION_ID, buildNotification());
 
             mediaPlayer.prepareAsync();
             loadArtworkAsync(currentArtworkUrl);
@@ -341,6 +351,7 @@ public class MusicService extends Service implements
                 mediaPlayer.pause();
                 isPlaying = false;
                 progressHandler.removeCallbacks(progressRunnable);
+                if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
                 int pos = mediaPlayer.getCurrentPosition();
                 updatePlaybackState(PlaybackStateCompat.STATE_PAUSED, pos);
                 updateNotification();
@@ -356,6 +367,7 @@ public class MusicService extends Service implements
         if (mediaPlayer != null && isPrepared && !isPlaying) {
             requestAudioFocus();
             try {
+                if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
                 mediaPlayer.start();
                 isPlaying = true;
                 int pos = mediaPlayer.getCurrentPosition();
@@ -497,6 +509,11 @@ public class MusicService extends Service implements
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0
         );
 
+        PendingIntent stopIntent = PendingIntent.getService(
+                this, 4, new Intent(this, MusicService.class).setAction(ACTION_STOP),
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0
+        );
+
         int playPauseIcon = isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play;
         String playPauseTitle = isPlaying ? "Pause" : "Play";
 
@@ -506,6 +523,8 @@ public class MusicService extends Service implements
                 .setContentText(currentArtist)
                 .setSubText(currentAlbum)
                 .setContentIntent(contentIntent)
+                .setDeleteIntent(stopIntent)
+                .setOngoing(isPlaying)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setOnlyAlertOnce(true)
@@ -524,7 +543,6 @@ public class MusicService extends Service implements
     }
 
     private void updateNotification() {
-        if (!isPrepared && !isPlaying) return;
         NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager != null) {
             manager.notify(NOTIFICATION_ID, buildNotification());

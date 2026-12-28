@@ -187,7 +187,7 @@ public class NativeAudioPlugin: CAPPlugin {
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(playerItemFailedToPlayToEndTime(_:)),
-            name: .AVPlayerItemFailedToPlayToEndTimeErrorKey as NSNotification.Name,
+            name: .AVPlayerItemFailedToPlayToEndTime,
             object: item
         )
         
@@ -377,7 +377,7 @@ public class NativeAudioPlugin: CAPPlugin {
         timeControlObserver = nil
         
         NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
-        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemFailedToPlayToEndTimeErrorKey as NSNotification.Name, object: playerItem)
+        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemFailedToPlayToEndTime, object: playerItem)
         
         player?.pause()
         player = nil

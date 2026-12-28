@@ -7,6 +7,8 @@ import android.content.ServiceConnection;
 import android.os.IBinder;
 import android.util.Log;
 
+import androidx.core.content.ContextCompat;
+
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -68,7 +70,7 @@ public class NativeAudioPlugin extends Plugin implements MusicService.MusicListe
         if (context != null && !isBound) {
             Intent intent = new Intent(context, MusicService.class);
             try {
-                context.startService(intent);
+                ContextCompat.startForegroundService(context, intent);
                 context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
             } catch (Exception e) {
                 Log.e(TAG, "Failed to start/bind MusicService", e);
@@ -91,6 +93,14 @@ public class NativeAudioPlugin extends Plugin implements MusicService.MusicListe
             return;
         }
 
+        Context context = getContext();
+        if (context != null) {
+            try {
+                ContextCompat.startForegroundService(context, new Intent(context, MusicService.class));
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to promote MusicService to foreground", e);
+            }
+        }
         bindMusicService();
 
         if (musicService != null && isBound) {

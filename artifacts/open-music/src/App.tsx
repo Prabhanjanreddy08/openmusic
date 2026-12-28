@@ -730,21 +730,38 @@ function MusicProvider({ children }: { children: ReactNode }) {
   const playbackRef = useRef({ currentTime, duration, seek, audio });
   playbackRef.current = { currentTime, duration, seek, audio };
 
+  // Keep web audio playing across screen lock / tab backgrounding when not paused by user
+  useEffect(() => {
+    if (isNativePlatform()) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'hidden' || userPausedRef.current || !latest.current.playing) return;
+      if (activePlayerRef.current === 'audio' && audio && audio.paused && audio.src) {
+        void audio.play().catch(() => {});
+      } else if (activePlayerRef.current === 'yt' && ytPlayerRef.current?.playVideo) {
+        try { ytPlayerRef.current.playVideo(); } catch {}
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [audio]);
+
   // MediaSession API Integration for Phone Lock Screen & Notification Controls
   useEffect(() => {
     if (!('mediaSession' in navigator) || !current) return;
 
     try {
+      const artwork = current.artworkUrl
+        ? [{ src: current.artworkUrl, sizes: '512x512' }]
+        : [
+            { src: '/icon.png', sizes: '512x512', type: 'image/png' },
+            { src: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' },
+            { src: '/favicon.png', sizes: '96x96', type: 'image/png' },
+          ];
       navigator.mediaSession.metadata = new MediaMetadata({
         title: current.title,
         artist: current.artist,
         album: current.album || 'Open Music',
-        artwork: [
-          { src: current.artworkUrl || '/icon.png', sizes: '512x512', type: 'image/png' },
-          { src: current.artworkUrl || '/icon.png', sizes: '256x256', type: 'image/png' },
-          { src: current.artworkUrl || '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' },
-          { src: current.artworkUrl || '/favicon.png', sizes: '96x96', type: 'image/png' },
-        ],
+        artwork,
       });
 
       navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';

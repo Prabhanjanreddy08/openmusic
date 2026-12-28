@@ -239,6 +239,19 @@ export async function searchOpenverse(query: string, signal?: AbortSignal, page 
 
 const youtubeCache = new Map<string, CacheEntry>();
 
+export function safeExternalUrl(url: string | undefined | null): string {
+  if (!url) return '';
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
 export function isLocalStreamHost(): boolean {
   if (typeof window === 'undefined') return false;
   const host = window.location.hostname.toLowerCase();

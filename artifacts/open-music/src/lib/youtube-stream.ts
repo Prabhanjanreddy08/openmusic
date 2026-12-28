@@ -19,6 +19,27 @@ const MAX_WARM_HEADS = 20;
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
+export function setSafeCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  if (!origin) return;
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname.toLowerCase();
+    const isLocal =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '[::1]' ||
+      /^192\.168\.\d+\.\d+$/.test(host) ||
+      /^10\.\d+\.\d+\.\d+$/.test(host);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLocal) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+  } catch {
+    // Ignore malformed origin
+  }
+}
+
 const ytdl = new Ytdl({ timeoutMs: GET_INFO_TIMEOUT_MS });
 const streamUrlCache = new Map<string, CachedAudioStream>();
 const inFlightInfo = new Map<string, Promise<CachedAudioStream | null>>();
@@ -289,7 +310,8 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
       res.statusCode = parsed.hasRange ? 206 : 200;
       res.setHeader('Content-Type', streamInfo.mimeType || 'audio/mp4');
       res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      setSafeCorsHeaders(req, res);
       res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
       res.setHeader('Cache-Control', 'public, max-age=3600');
 
@@ -394,7 +416,8 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
     res.statusCode = parsed.hasRange ? 206 : 200;
     res.setHeader('Content-Type', firstResp.headers.get('content-type') || streamInfo.mimeType || 'audio/mp4');
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    setSafeCorsHeaders(req, res);
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
     res.setHeader('Cache-Control', 'public, max-age=3600');
 
@@ -483,7 +506,8 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
     if (!res.headersSent) {
       res.statusCode = 502;
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ error: err?.message || 'Stream error' }));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.end(JSON.stringify({ error: 'Stream error' }));
     } else if (!res.writableEnded) {
       res.end();
     }

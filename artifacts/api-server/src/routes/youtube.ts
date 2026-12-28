@@ -1,8 +1,37 @@
-import { Router, type IRouter } from "express";
+import { Router, type IRouter, type Request as ExpressRequest, type Response as ExpressResponse } from "express";
 import { type ErrorResponse, SearchYouTubeQueryParams, SearchYouTubeResponse } from "@workspace/api-zod";
 import { Ytdl } from "@distube/ytdl-core";
+import { createRateLimiter } from "../middlewares/rate-limit";
+import { isAllowedOrigin } from "../lib/cors-config";
 
 const router: IRouter = Router();
+const VIDEO_ID_REGEX = /^[\w-]{6,16}$/;
+
+const searchLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 60,
+  message: "Too many search requests. Please wait a moment and try again.",
+});
+
+const streamLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 120,
+  message: "Too many stream requests. Please slow down.",
+});
+
+const prefetchLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 40,
+  message: "Too many prefetch requests.",
+});
+
+function setCorsHeaders(req: ExpressRequest, res: ExpressResponse): void {
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+}
 const CACHE_TTL = 5 * 60_000;
 const CACHE_LIMIT = 120;
 const CHUNK_SIZE = 1024 * 1024;
@@ -118,7 +147,7 @@ function errorBody(error: string): ErrorResponse {
   return { error };
 }
 
-router.get("/youtube/search", async (req, res): Promise<void> => {
+router.get("/youtube/search", searchLimiter, async (req, res): Promise<void> => {
   const parsed = SearchYouTubeQueryParams.safeParse({
     q: typeof req.query.q === "string" ? req.query.q : "",
     ...(typeof req.query.pageToken === "string" ? { pageToken: req.query.pageToken } : {}),
@@ -227,11 +256,14 @@ router.get("/youtube/search", async (req, res): Promise<void> => {
       const contents = section.itemSectionRenderer?.contents || [];
       for (const content of contents) {
         const v = content.videoRenderer;
-        if (v && v.videoId) {
+        if (v && typeof v.videoId === "string" && VIDEO_ID_REGEX.test(v.videoId)) {
           const title = v.title?.runs?.map((r: { text: string }) => r.text).join("") || "";
           const channel = v.ownerText?.runs?.map((r: { text: string }) => r.text).join("") || v.shortBylineText?.runs?.map((r: { text: string }) => r.text).join("") || "YouTube Artist";
           const desc = v.detailedMetadataSnippets?.[0]?.snippetText?.runs?.map((r: { text: string }) => r.text).join("") || "";
-          const thumb = v.thumbnail?.thumbnails?.slice(-1)[0]?.url || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`;
+          const rawThumb = v.thumbnail?.thumbnails?.slice(-1)[0]?.url || "";
+          const thumb = /^https:\/\//i.test(rawThumb)
+            ? rawThumb
+            : `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`;
 
           items.push({
             id: v.videoId,
@@ -239,7 +271,7 @@ router.get("/youtube/search", async (req, res): Promise<void> => {
             channel,
             description: desc,
             thumbnailUrl: thumb,
-            sourceUrl: `https://www.youtube.com/watch?v=${v.videoId}`,
+            sourceUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(v.videoId)}`,
           });
         }
       }
@@ -260,11 +292,11 @@ router.get("/youtube/search", async (req, res): Promise<void> => {
   }
 });
 
-router.get("/youtube/prefetch", (req, res): void => {
+router.get("/youtube/prefetch", prefetchLimiter, (req, res): void => {
   const rawIds = typeof req.query.ids === "string" ? req.query.ids : "";
-  const ids = [...new Set(rawIds.split(",").map((s) => s.trim()).filter((id) => /^[\w-]{6,16}$/.test(id)))].slice(0, 5);
+  const ids = [...new Set(rawIds.split(",").map((s) => s.trim()).filter((id) => VIDEO_ID_REGEX.test(id)))].slice(0, 5);
   const warmCount = Math.max(0, Math.min(3, Number(req.query.warm || "1") || 0));
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  setCorsHeaders(req, res);
   res.json({ ok: true, count: ids.length });
   void (async () => {
     for (let i = 0; i < ids.length; i++) {
@@ -273,9 +305,9 @@ router.get("/youtube/prefetch", (req, res): void => {
   })();
 });
 
-router.get("/youtube/stream", async (req, res): Promise<void> => {
+router.get("/youtube/stream", streamLimiter, async (req, res): Promise<void> => {
   const id = typeof req.query.id === "string" ? req.query.id.trim() : "";
-  if (!id || !/^[\w-]{6,16}$/.test(id)) {
+  if (!id || !VIDEO_ID_REGEX.test(id)) {
     res.status(400).json(errorBody("A valid YouTube video ID is required."));
     return;
   }
@@ -339,7 +371,7 @@ router.get("/youtube/stream", async (req, res): Promise<void> => {
       res.status(hasRange ? 206 : 200);
       res.setHeader("Content-Type", cached.mimeType || "audio/mp4");
       res.setHeader("Accept-Ranges", "bytes");
-      res.setHeader("Access-Control-Allow-Origin", "*");
+      setCorsHeaders(req, res);
       res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
       res.setHeader("Cache-Control", "public, max-age=3600");
 
@@ -443,7 +475,7 @@ router.get("/youtube/stream", async (req, res): Promise<void> => {
     res.status(hasRange ? 206 : 200);
     res.setHeader("Content-Type", upstream.headers.get("content-type") || cached.mimeType || "audio/mp4");
     res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    setCorsHeaders(req, res);
     res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
     res.setHeader("Cache-Control", "public, max-age=3600");
 
@@ -512,7 +544,7 @@ router.get("/youtube/stream", async (req, res): Promise<void> => {
     }
     req.log?.warn?.({ err, videoId: id }, "Failed to stream YouTube audio");
     if (!res.headersSent) {
-      res.status(502).json(errorBody(err?.message || "Could not stream audio from YouTube."));
+      res.status(502).json(errorBody("Could not stream audio from YouTube."));
     } else if (!res.writableEnded) {
       res.end();
     }

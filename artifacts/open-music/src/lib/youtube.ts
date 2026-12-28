@@ -44,9 +44,15 @@ export async function searchYouTube(
   options?: { language?: string; pageToken?: string; apiKey?: string }
 ): Promise<YouTubeSearchResponse> {
   const q = query.trim();
-  if (!q) {
+  if (!q || q.length < 2 || q.length > 120) {
     return { items: [] };
   }
+  const safeLanguage =
+    options?.language && /^[a-z]{2}$/i.test(options.language.trim())
+      ? options.language.trim().toLowerCase()
+      : undefined;
+  const safePageToken =
+    options?.pageToken && options.pageToken.length <= 200 ? options.pageToken : undefined;
 
   const apiKey = options?.apiKey || process.env.YOUTUBE_API_KEY;
 
@@ -58,8 +64,8 @@ export async function searchYouTube(
       url.searchParams.set('videoEmbeddable', 'true');
       url.searchParams.set('maxResults', '25');
       url.searchParams.set('q', q);
-      if (options?.pageToken) url.searchParams.set('pageToken', options.pageToken);
-      if (options?.language) url.searchParams.set('relevanceLanguage', options.language);
+      if (safePageToken) url.searchParams.set('pageToken', safePageToken);
+      if (safeLanguage) url.searchParams.set('relevanceLanguage', safeLanguage);
       url.searchParams.set('key', apiKey);
 
       const res = await fetch(url.toString(), { signal: AbortSignal.timeout(6000) });
@@ -115,7 +121,7 @@ export async function searchYouTube(
     headers: {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      'Accept-Language': options?.language ? `${options.language},en;q=0.9` : 'en-US,en;q=0.9',
+      'Accept-Language': safeLanguage ? `${safeLanguage},en;q=0.9` : 'en-US,en;q=0.9',
     },
     signal: AbortSignal.timeout(10000),
   });
@@ -140,7 +146,7 @@ export async function searchYouTube(
       const contents = section.itemSectionRenderer?.contents || [];
       for (const content of contents) {
         const v = content.videoRenderer;
-        if (v && v.videoId) {
+        if (v && typeof v.videoId === 'string' && /^[\w-]{6,16}$/.test(v.videoId)) {
           const title = v.title?.runs?.map((r: { text: string }) => r.text).join('') || '';
           const channel =
             v.ownerText?.runs?.map((r: { text: string }) => r.text).join('') ||
@@ -148,9 +154,10 @@ export async function searchYouTube(
             'YouTube Music';
           const lengthStr = v.lengthText?.simpleText || '';
           const duration = parseDurationText(lengthStr);
-          const thumb =
-            v.thumbnail?.thumbnails?.slice(-1)[0]?.url ||
-            `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`;
+          const rawThumb = v.thumbnail?.thumbnails?.slice(-1)[0]?.url || '';
+          const thumb = /^https:\/\//i.test(rawThumb)
+            ? rawThumb
+            : `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`;
           const desc =
             v.detailedMetadataSnippets?.[0]?.snippetText?.runs?.map((r: { text: string }) => r.text).join('') ||
             '';
@@ -161,7 +168,7 @@ export async function searchYouTube(
             channel: decodeHtmlEntities(channel),
             description: decodeHtmlEntities(desc),
             thumbnailUrl: thumb,
-            sourceUrl: `https://www.youtube.com/watch?v=${v.videoId}`,
+            sourceUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(v.videoId)}`,
             duration,
             durationText: lengthStr,
           });

@@ -153,6 +153,10 @@ overrides:
   esbuild: "0.28.2"
   # orval pins js-yaml to an exact version older than the CVE fix (>=4.3.2)
   js-yaml: '4.3.2'
+  proxy-addr: '>=2.0.8'
+  body-parser: '>=2.4.0'
+  source-map-js: '>=1.2.2'
+  cross-spawn: '>=7.1.1'
 
 allowBuilds:
   esbuild: true

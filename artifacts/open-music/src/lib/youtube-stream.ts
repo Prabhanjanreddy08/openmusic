@@ -10,35 +10,14 @@ export interface CachedAudioStream {
 }
 
 const CHUNK_SIZE = 1024 * 1024; // 1 MB bounded chunks avoid YouTube's ~32 KB/s open-range throttle
-const WARM_HEAD_SIZE = 256 * 1024; // 256 KB instant-start buffer (~16s of 128kbps AAC)
+const WARM_HEAD_SIZE = 128 * 1024; // 128 KB instant-start buffer (~8s of 128kbps AAC)
 const CACHE_TTL_MS = 2 * 3600_000;
 const GET_INFO_TIMEOUT_MS = 8_000;
 const CHUNK_TIMEOUT_MS = 12_000;
 const MAX_STREAM_CACHE = 200;
-const MAX_WARM_HEADS = 20;
+const MAX_WARM_HEADS = 30;
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-
-export function setSafeCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
-  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-  if (!origin) return;
-  try {
-    const parsed = new URL(origin);
-    const host = parsed.hostname.toLowerCase();
-    const isLocal =
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '[::1]' ||
-      /^192\.168\.\d+\.\d+$/.test(host) ||
-      /^10\.\d+\.\d+\.\d+$/.test(host);
-    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLocal) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-    }
-  } catch {
-    // Ignore malformed origin
-  }
-}
 
 const ytdl = new Ytdl({ timeoutMs: GET_INFO_TIMEOUT_MS });
 const streamUrlCache = new Map<string, CachedAudioStream>();
@@ -294,6 +273,18 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
       return;
     }
 
+    // If a prefetch warm-up is already downloading the head chunk, wait briefly for it
+    // instead of starting a duplicate upstream download over the same connection.
+    const pendingWarm = inFlightWarm.get(id);
+    if (pendingWarm && parsed.start < WARM_HEAD_SIZE && !(parsed.end !== undefined && parsed.end < 1024)) {
+      await Promise.race([pendingWarm, new Promise((resolve) => setTimeout(resolve, 1_200))]);
+    }
+
+    // If client sends a tiny probe (e.g. Safari bytes=0-1), also warm the 128 KB head in the background
+    if (parsed.start === 0 && parsed.end !== undefined && parsed.end < 1024 && !streamInfo.headChunk) {
+      void prefetchStream(id, true);
+    }
+
     // Fast path: serve cached head chunk from RAM immediately if request starts inside it
     const cachedHead = streamInfo.headChunk;
     if (cachedHead && parsed.start < cachedHead.byteLength) {
@@ -310,8 +301,7 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
       res.statusCode = parsed.hasRange ? 206 : 200;
       res.setHeader('Content-Type', streamInfo.mimeType || 'audio/mp4');
       res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      setSafeCorsHeaders(req, res);
+      res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
       res.setHeader('Cache-Control', 'public, max-age=3600');
 
@@ -416,8 +406,7 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
     res.statusCode = parsed.hasRange ? 206 : 200;
     res.setHeader('Content-Type', firstResp.headers.get('content-type') || streamInfo.mimeType || 'audio/mp4');
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    setSafeCorsHeaders(req, res);
+    res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
     res.setHeader('Cache-Control', 'public, max-age=3600');
 
@@ -499,16 +488,14 @@ export async function handleYouTubeStream(req: IncomingMessage, res: ServerRespo
       res.end();
     }
   } catch (err: any) {
-    if (abortController.signal.aborted) {
+    if (abortController.signal.aborted || err?.name === 'AbortError') {
       if (!res.writableEnded) res.end();
       return;
     }
     if (!res.headersSent) {
-      const status = err?.name === 'AbortError' || err?.name === 'TimeoutError' ? 504 : 502;
-      res.statusCode = status;
+      res.statusCode = 502;
       res.setHeader('Content-Type', 'application/json');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.end(JSON.stringify({ error: 'Stream error' }));
+      res.end(JSON.stringify({ error: err?.message || 'Stream error' }));
     } else if (!res.writableEnded) {
       res.end();
     }

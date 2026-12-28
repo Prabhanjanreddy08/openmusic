@@ -1,41 +1,12 @@
-import { Router, type IRouter, type Request as ExpressRequest, type Response as ExpressResponse } from "express";
+import { Router, type IRouter } from "express";
 import { type ErrorResponse, SearchYouTubeQueryParams, SearchYouTubeResponse } from "@workspace/api-zod";
 import { Ytdl } from "@distube/ytdl-core";
-import { createRateLimiter } from "../middlewares/rate-limit";
-import { isAllowedOrigin } from "../lib/cors-config";
 
 const router: IRouter = Router();
-const VIDEO_ID_REGEX = /^[\w-]{6,16}$/;
-
-const searchLimiter = createRateLimiter({
-  windowMs: 60_000,
-  maxRequests: 180,
-  message: "Too many search requests. Please wait a moment and try again.",
-});
-
-const streamLimiter = createRateLimiter({
-  windowMs: 60_000,
-  maxRequests: 300,
-  message: "Too many stream requests. Please slow down.",
-});
-
-const prefetchLimiter = createRateLimiter({
-  windowMs: 60_000,
-  maxRequests: 120,
-  message: "Too many prefetch requests.",
-});
-
-function setCorsHeaders(req: ExpressRequest, res: ExpressResponse): void {
-  const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-  if (origin && isAllowedOrigin(origin)) {
-    res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Vary", "Origin");
-  }
-}
 const CACHE_TTL = 5 * 60_000;
 const CACHE_LIMIT = 120;
 const CHUNK_SIZE = 1024 * 1024;
-const WARM_HEAD_SIZE = 256 * 1024;
+const WARM_HEAD_SIZE = 128 * 1024;
 const GET_INFO_TIMEOUT_MS = 8_000;
 const CHUNK_TIMEOUT_MS = 12_000;
 const STREAM_USER_AGENT =
@@ -43,10 +14,7 @@ const STREAM_USER_AGENT =
 
 const responseCache = new Map<string, { createdAt: number; data: ReturnType<typeof SearchYouTubeResponse.parse> }>();
 
-const ytdl = new Ytdl({
-  timeoutMs: GET_INFO_TIMEOUT_MS,
-  ...(process.env.YOUTUBE_COOKIE ? { cookie: process.env.YOUTUBE_COOKIE } : {}),
-});
+const ytdl = new Ytdl({ timeoutMs: GET_INFO_TIMEOUT_MS });
 interface CachedAudioStream {
   url: string;
   mimeType: string;
@@ -150,7 +118,7 @@ function errorBody(error: string): ErrorResponse {
   return { error };
 }
 
-router.get("/youtube/search", searchLimiter, async (req, res): Promise<void> => {
+router.get("/youtube/search", async (req, res): Promise<void> => {
   const parsed = SearchYouTubeQueryParams.safeParse({
     q: typeof req.query.q === "string" ? req.query.q : "",
     ...(typeof req.query.pageToken === "string" ? { pageToken: req.query.pageToken } : {}),
@@ -245,7 +213,7 @@ router.get("/youtube/search", searchLimiter, async (req, res): Promise<void> => 
     }
 
     const html = await upstream.text();
-    const match = html.match(/ytInitialData\s*=\s*(\{.*?\});\s*<\/script>/s) || html.match(/ytInitialData\s*=\s*(\{.+?\});/s);
+    const match = html.match(/ytInitialData\s*=\s*({.+?});/s);
     if (!match) {
       res.json(SearchYouTubeResponse.parse({ items: [] }));
       return;
@@ -259,14 +227,11 @@ router.get("/youtube/search", searchLimiter, async (req, res): Promise<void> => 
       const contents = section.itemSectionRenderer?.contents || [];
       for (const content of contents) {
         const v = content.videoRenderer;
-        if (v && typeof v.videoId === "string" && VIDEO_ID_REGEX.test(v.videoId)) {
+        if (v && v.videoId) {
           const title = v.title?.runs?.map((r: { text: string }) => r.text).join("") || "";
           const channel = v.ownerText?.runs?.map((r: { text: string }) => r.text).join("") || v.shortBylineText?.runs?.map((r: { text: string }) => r.text).join("") || "YouTube Artist";
           const desc = v.detailedMetadataSnippets?.[0]?.snippetText?.runs?.map((r: { text: string }) => r.text).join("") || "";
-          const rawThumb = v.thumbnail?.thumbnails?.slice(-1)[0]?.url || "";
-          const thumb = /^https:\/\//i.test(rawThumb)
-            ? rawThumb
-            : `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`;
+          const thumb = v.thumbnail?.thumbnails?.slice(-1)[0]?.url || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`;
 
           items.push({
             id: v.videoId,
@@ -274,7 +239,7 @@ router.get("/youtube/search", searchLimiter, async (req, res): Promise<void> => 
             channel,
             description: desc,
             thumbnailUrl: thumb,
-            sourceUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(v.videoId)}`,
+            sourceUrl: `https://www.youtube.com/watch?v=${v.videoId}`,
           });
         }
       }
@@ -295,11 +260,11 @@ router.get("/youtube/search", searchLimiter, async (req, res): Promise<void> => 
   }
 });
 
-router.get("/youtube/prefetch", prefetchLimiter, (req, res): void => {
+router.get("/youtube/prefetch", (req, res): void => {
   const rawIds = typeof req.query.ids === "string" ? req.query.ids : "";
-  const ids = [...new Set(rawIds.split(",").map((s) => s.trim()).filter((id) => VIDEO_ID_REGEX.test(id)))].slice(0, 5);
+  const ids = [...new Set(rawIds.split(",").map((s) => s.trim()).filter((id) => /^[\w-]{6,16}$/.test(id)))].slice(0, 5);
   const warmCount = Math.max(0, Math.min(3, Number(req.query.warm || "1") || 0));
-  setCorsHeaders(req, res);
+  res.setHeader("Access-Control-Allow-Origin", "*");
   res.json({ ok: true, count: ids.length });
   void (async () => {
     for (let i = 0; i < ids.length; i++) {
@@ -308,9 +273,9 @@ router.get("/youtube/prefetch", prefetchLimiter, (req, res): void => {
   })();
 });
 
-router.get("/youtube/stream", streamLimiter, async (req, res): Promise<void> => {
+router.get("/youtube/stream", async (req, res): Promise<void> => {
   const id = typeof req.query.id === "string" ? req.query.id.trim() : "";
-  if (!id || !VIDEO_ID_REGEX.test(id)) {
+  if (!id || !/^[\w-]{6,16}$/.test(id)) {
     res.status(400).json(errorBody("A valid YouTube video ID is required."));
     return;
   }
@@ -365,6 +330,14 @@ router.get("/youtube/stream", streamLimiter, async (req, res): Promise<void> => 
         signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(CHUNK_TIMEOUT_MS)]),
       });
 
+    const pendingWarm = inFlightWarm.get(id);
+    if (pendingWarm && start < WARM_HEAD_SIZE && !(end !== undefined && end < 1024)) {
+      await Promise.race([pendingWarm, new Promise((resolve) => setTimeout(resolve, 1_200))]);
+    }
+    if (start === 0 && end !== undefined && end < 1024 && !cached.headChunk) {
+      void prefetchStream(id, true);
+    }
+
     const cachedHead = cached.headChunk;
     if (cachedHead && start < cachedHead.byteLength) {
       const finalEnd = end !== undefined
@@ -374,7 +347,7 @@ router.get("/youtube/stream", streamLimiter, async (req, res): Promise<void> => 
       res.status(hasRange ? 206 : 200);
       res.setHeader("Content-Type", cached.mimeType || "audio/mp4");
       res.setHeader("Accept-Ranges", "bytes");
-      setCorsHeaders(req, res);
+      res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
       res.setHeader("Cache-Control", "public, max-age=3600");
 
@@ -478,7 +451,7 @@ router.get("/youtube/stream", streamLimiter, async (req, res): Promise<void> => 
     res.status(hasRange ? 206 : 200);
     res.setHeader("Content-Type", upstream.headers.get("content-type") || cached.mimeType || "audio/mp4");
     res.setHeader("Accept-Ranges", "bytes");
-    setCorsHeaders(req, res);
+    res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
     res.setHeader("Cache-Control", "public, max-age=3600");
 
@@ -541,14 +514,13 @@ router.get("/youtube/stream", streamLimiter, async (req, res): Promise<void> => 
 
     if (!res.writableEnded) res.end();
   } catch (err: any) {
-    if (abortController.signal.aborted) {
+    if (abortController.signal.aborted || err?.name === "AbortError") {
       if (!res.writableEnded) res.end();
       return;
     }
     req.log?.warn?.({ err, videoId: id }, "Failed to stream YouTube audio");
     if (!res.headersSent) {
-      const status = err?.name === "AbortError" || err?.name === "TimeoutError" ? 504 : 502;
-      res.status(status).json(errorBody("Could not stream audio from YouTube."));
+      res.status(502).json(errorBody(err?.message || "Could not stream audio from YouTube."));
     } else if (!res.writableEnded) {
       res.end();
     }

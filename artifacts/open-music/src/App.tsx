@@ -10,7 +10,7 @@ import {
   VolumeX, X, Shuffle, Repeat, Repeat1, ChevronDown, ExternalLink, Clock3, Trash2,
   ListPlus, ArrowLeft, Check, AlertCircle, Headphones, Loader2,
 } from 'lucide-react';
-import { emptyFilters, searchMusic, prefetchYouTubeTracks, shouldUseDirectAudioProxy, isLocalStreamHost, safeExternalUrl, SearchProviderError, getApiBaseUrl, type SearchFilters, type Track } from '@/lib/source';
+import { emptyFilters, searchMusic, prefetchYouTubeTracks, shouldUseDirectAudioProxy, SearchProviderError, getApiBaseUrl, type SearchFilters, type Track } from '@/lib/source';
 import { App as CapApp } from '@capacitor/app';
 import {
   NativeAudio,
@@ -78,20 +78,7 @@ const queryClient = new QueryClient();
 function readState(): LocalState {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
-    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return DEFAULT_STATE;
-    return {
-      ...DEFAULT_STATE,
-      favorites: Array.isArray(saved.favorites) ? saved.favorites.filter((x: unknown): x is string => typeof x === 'string') : [],
-      playlists: Array.isArray(saved.playlists) ? saved.playlists : [],
-      recent: Array.isArray(saved.recent) ? saved.recent : [],
-      queue: Array.isArray(saved.queue) ? saved.queue : [],
-      theme: saved.theme === 'light' ? 'light' : 'dark',
-      volume: typeof saved.volume === 'number' && Number.isFinite(saved.volume) ? Math.max(0, Math.min(1, saved.volume)) : DEFAULT_STATE.volume,
-      muted: Boolean(saved.muted),
-      shuffle: Boolean(saved.shuffle),
-      repeat: saved.repeat === 'all' || saved.repeat === 'one' ? saved.repeat : 'off',
-      tracks: saved.tracks && typeof saved.tracks === 'object' && !Array.isArray(saved.tracks) ? saved.tracks : {},
-    };
+    return { ...DEFAULT_STATE, ...saved, tracks: saved.tracks || {} };
   } catch { return DEFAULT_STATE; }
 }
 
@@ -209,15 +196,6 @@ function MusicProvider({ children }: { children: ReactNode }) {
                     } catch {}
                   }
                 }, 50);
-                setTimeout(() => {
-                  if (activePlayerRef.current === 'yt' && ytPlayerRef.current?.getPlayerState) {
-                    try {
-                      if (ytPlayerRef.current.getPlayerState() !== 1) {
-                        setPlaying(false);
-                      }
-                    } catch {}
-                  }
-                }, 500);
               }
             } else if (event.data === 0) {
               const { local: snapshot, current: track } = latest.current;
@@ -515,7 +493,7 @@ function MusicProvider({ children }: { children: ReactNode }) {
         fallbackTimerRef.current = window.setTimeout(() => {
           fallbackTimerRef.current = null;
           if (playAttemptRef.current !== attemptId || userPausedRef.current) return;
-          if (audio.readyState < 2 && audio.paused) {
+          if (audio.readyState === 0 && audio.paused) {
             audio.pause();
             audio.removeAttribute('src');
             audio.load();
@@ -530,7 +508,7 @@ function MusicProvider({ children }: { children: ReactNode }) {
               pendingVideoRef.current = videoId;
             }
           }
-        }, isLocalStreamHost() ? 3_000 : 5_000);
+        }, 6_000);
       }
       void audio.play().then(() => {
         if (playAttemptRef.current !== attemptId) return;
@@ -944,9 +922,6 @@ function useSourceTracks(query: string, filters: SearchFilters, enabled = true) 
           });
           setHasMore(result.hasMore);
           music.cacheTracks(result.tracks);
-          if (requestedPage === 1 && result.tracks.length > 0) {
-            prefetchYouTubeTracks(result.tracks.slice(0, 3), 2, true);
-          }
         })
         .catch((reason: unknown) => {
           if (reason instanceof DOMException && reason.name === 'AbortError') return;
@@ -967,7 +942,7 @@ function useSourceTracks(query: string, filters: SearchFilters, enabled = true) 
             setLoadingMore(false);
           }
         });
-    }, 280);
+    }, query.trim() ? 280 : 0);
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [query, stableFilters, enabled, attempt, page, music.cacheTracks]);
   return {
@@ -1047,6 +1022,7 @@ function TrackCard({ track, compact = false }: { track: Track; compact?: boolean
     className={`track-card ${compact ? 'track-row' : ''}`}
     data-testid={`track-card-${track.id}`}
     onPointerEnter={() => prefetchYouTubeTracks([track], 1)}
+    onPointerDown={() => prefetchYouTubeTracks([track], 1)}
     onTouchStart={() => prefetchYouTubeTracks([track], 1)}
   >
     <div className="artwork-wrap">
@@ -1075,7 +1051,7 @@ function SearchPage() {
   const [showFilters, setShowFilters] = useState(false);
   return <div className="page-wrap">
     <Header eyebrow="Find your song" title="Search all music on YouTube" subtitle="Search and play any song, artist, album, or track." />
-    <div className="search-tools"><label className="search-field"><Search size={19} /><input value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); setQuery(draft); } }} placeholder="Try an artist, song title, lyrics, or album…" aria-label="Search music" data-testid="input-search" /><kbd>ENTER</kbd>{draft && <button onClick={() => setDraft('')} aria-label="Clear search" data-testid="button-clear-search"><X size={16} /></button>}</label><button className={`filter-toggle ${showFilters ? 'selected' : ''}`} onClick={() => setShowFilters((value) => !value)} data-testid="button-filters"><SlidersHorizontal size={16} /> Filters</button></div>
+    <div className="search-tools"><label className="search-field"><Search size={19} /><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Try an artist, song title, lyrics, or album…" aria-label="Search music" data-testid="input-search" /><kbd>ENTER</kbd>{draft && <button onClick={() => setDraft('')} aria-label="Clear search" data-testid="button-clear-search"><X size={16} /></button>}</label><button className={`filter-toggle ${showFilters ? 'selected' : ''}`} onClick={() => setShowFilters((value) => !value)} data-testid="button-filters"><SlidersHorizontal size={16} /> Filters</button></div>
     {showFilters && <div className="filter-panel" data-testid="search-filters">
       <FilterInput label="Language" value={filters.language} onChange={(value) => setFilters({ ...filters, language: value })} placeholder="e.g. Hindi, English, Spanish" />
       <FilterInput label="Artist / creator" value={filters.artist} onChange={(value) => setFilters({ ...filters, artist: value })} placeholder="Creator or singer name" />
@@ -1167,6 +1143,7 @@ function TrackListRow({ track, index, onPlay, onRemove }: { track: Track; index:
     className={`list-row ${music.current?.id === track.id ? 'is-current' : ''}`}
     data-testid={`list-track-${track.id}`}
     onPointerEnter={() => prefetchYouTubeTracks([track], 1)}
+    onPointerDown={() => prefetchYouTubeTracks([track], 1)}
     onTouchStart={() => prefetchYouTubeTracks([track], 1)}
   >
     <button className="row-index" onClick={onPlay} aria-label={`Play ${track.title}`} data-testid={`row-play-${track.id}`}>{music.current?.id === track.id && music.playing ? <AudioLines size={15} /> : String(index + 1).padStart(2, '0')}</button>
@@ -1223,7 +1200,7 @@ function ExpandedPlayer({ onClose }: { onClose: () => void }) {
         <h2 className="serif">{track?.title || 'Unknown Track'}</h2>
         <p>{track?.artist || 'Unknown Artist'}</p>
       </div>
-      {safeExternalUrl(track?.sourceUrl) && <div className="expanded-credit"><a href={safeExternalUrl(track?.sourceUrl)} target="_blank" rel="noopener noreferrer">Source on {track?.source || 'YouTube'} <ExternalLink size={12} /></a></div>}
+      {track?.sourceUrl && <div className="expanded-credit"><a href={track.sourceUrl} target="_blank" rel="noreferrer">Source on {track.source || 'YouTube'} <ExternalLink size={12} /></a></div>}
       <div className="expanded-seek"><input type="range" min="0" max={music.duration || 100} value={music.duration ? music.currentTime : 0} onChange={(event) => music.seek(Number(event.target.value))} aria-label="Seek playback" style={{ '--progress': `${progress}%` } as CSSProperties} /><div className="seek-labels"><span>{formatTime(music.currentTime)}</span><span>{formatTime(music.duration)}</span></div></div>
       <div className="expanded-controls"><button className={`player-control ${music.shuffle ? 'control-on' : ''}`} onClick={music.toggleShuffle} aria-label="Toggle shuffle"><Shuffle size={19} /></button><button className="player-control" onClick={music.previous} aria-label="Previous"><SkipBack size={24} fill="currentColor" /></button><button className="expanded-play" onClick={music.togglePlay} aria-label={music.playing ? 'Pause' : 'Play'}>{music.buffering && !music.playing ? <Loader2 size={26} className="animate-spin" /> : music.playing ? <Pause size={26} fill="currentColor" /> : <Play size={26} fill="currentColor" />}</button><button className="player-control" onClick={music.next} aria-label="Next"><SkipForward size={24} fill="currentColor" /></button><button className={`player-control ${music.repeat !== 'off' ? 'control-on' : ''}`} onClick={music.toggleRepeat} aria-label="Repeat">{music.repeat === 'one' ? <Repeat1 size={19} /> : <Repeat size={19} />}</button></div>
       <div className="expanded-volume"><button className="player-control" onClick={music.toggleMute} aria-label={music.muted ? 'Unmute' : 'Mute'} data-testid="expanded-button-mute">{music.muted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button><input type="range" min="0" max="1" step=".01" value={music.muted ? 0 : music.volume} onChange={(event) => music.setVolume(Number(event.target.value))} aria-label="Volume" data-testid="expanded-input-volume" /></div>

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, ExternalLink, Play, X } from "lucide-react";
-import { safeExternalUrl } from "@/lib/source";
 
 type YoutubeVideo = {
   id: string;
@@ -140,7 +139,7 @@ export function YouTubeSearch({ query, language, artist, album, genre }: Props) 
         <span className="youtube-play"><Play size={19} fill="currentColor" /></span>
       </button>
       <div className="youtube-card-info"><button className="youtube-title" onClick={() => setSelected(video)}>{video.title}</button><span>{video.channel}</span><p>{video.description || "YouTube video result."}</p>
-        <div className="youtube-card-actions"><button className="small-action" onClick={() => setSelected(video)}><Play size={13} /> Watch here</button>{safeExternalUrl(video.sourceUrl) && <a href={safeExternalUrl(video.sourceUrl)} target="_blank" rel="noopener noreferrer" className="youtube-source">YouTube <ExternalLink size={11} /></a>}</div>
+        <div className="youtube-card-actions"><button className="small-action" onClick={() => setSelected(video)}><Play size={13} /> Watch here</button><a href={video.sourceUrl} target="_blank" rel="noreferrer" className="youtube-source">YouTube <ExternalLink size={11} /></a></div>
       </div>
     </article>)}</div>}
     {nextPageToken && <div className="load-more-wrap"><button className="secondary-button" onClick={() => setPageToken(nextPageToken)} disabled={loading}>{loading ? "Finding more…" : "Load more YouTube videos"}</button></div>}
@@ -187,7 +186,7 @@ function YouTubePlayer({ video, onClose }: { video: YoutubeVideo; onClose: () =>
     <section className="youtube-player-dialog" role="dialog" aria-modal="true" aria-label={`YouTube player: ${video.title}`}>
       <div className="youtube-player-head"><div><span className="eyebrow">OFFICIAL YOUTUBE PLAYER</span><h2>{video.title}</h2><p>{video.channel}</p></div><button className="icon-button" onClick={onClose} aria-label="Close YouTube player"><X size={19} /></button></div>
       <div className="youtube-frame-wrap"><div className="youtube-frame" ref={container} />{!ready && !error && <div className="youtube-frame-loading"><span className="youtube-spinner" /> Loading YouTube’s player…</div>}</div>
-      {error && <div className="youtube-error" role="alert"><AlertCircle size={17} /><span>{error}</span>{safeExternalUrl(video.sourceUrl) && <a href={safeExternalUrl(video.sourceUrl)} target="_blank" rel="noopener noreferrer">Open on YouTube <ExternalLink size={12} /></a>}</div>}
+      {error && <div className="youtube-error" role="alert"><AlertCircle size={17} /><span>{error}</span><a href={video.sourceUrl} target="_blank" rel="noreferrer">Open on YouTube <ExternalLink size={12} /></a></div>}
       <p className="youtube-disclosure">YouTube controls video playback and may display ads or restrictions. Playback is not audio-only.</p>
     </section>
   </div>;
